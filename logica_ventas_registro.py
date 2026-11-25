@@ -36,6 +36,11 @@ def depurar_ventas_hio(df_ventas_hio: pd.DataFrame) -> pd.DataFrame:
     float_cols = df.select_dtypes(include=['float64', 'float32']).columns
     df[float_cols] = df[float_cols].round(2)
 
+    # Medio Pago con sólo espacios cuenta como vacío (fila "Sin medio de pago")
+    if 'Medio Pago' in df.columns:
+        df['Medio Pago'] = df['Medio Pago'].apply(
+            lambda x: np.nan if isinstance(x, str) and not x.strip() else x)
+
     # Generar columna Local a partir de Establecimiento
     def clasificar_local(establecimiento):
         if pd.isnull(establecimiento):
@@ -86,6 +91,9 @@ FONT_TITULO = Font(name=FUENTE, size=TAMANO + 1, bold=True)
 FILL_HEADER = PatternFill("solid", fgColor="305496")
 FILL_TOTAL = PatternFill("solid", fgColor="D9E1F2")
 FILL_AMARILLO = PatternFill("solid", fgColor="FFFF00")
+
+# Marca de "celda vacía" para los cuadros (Tipo o Medio Pago sin dato).
+SIN_VALOR = object()
 BORDE_FINO = Border(*[Side(style="thin", color="BFBFBF")] * 4)
 
 FORMATO_IMPORTE = '#,##0.00'
@@ -187,6 +195,13 @@ def _armar_cuadro_pivot(ws, df_mes, fila_inicio, col_inicio, titulo,
     """
     tipos = sorted([t for t in df_mes['Tipo'].dropna().unique().tolist()]) if not df_mes.empty else ['B', 'N']
     medios = sorted(df_mes['Medio Pago'].dropna().unique().tolist()) if not df_mes.empty else []
+    # Columna "Sin tipo" y fila "(Sin medio de pago)" sólo si hay filas así:
+    # sin ellas B + N no daría el Total general, o el comprobante no
+    # entraría en ningún cuadro. SIN_VALOR filtra celdas vacías en SUMIFS.
+    if not df_mes.empty and df_mes['Tipo'].isna().any():
+        tipos.append(SIN_VALOR)
+    if not df_mes.empty and df_mes['Medio Pago'].isna().any():
+        medios.append(SIN_VALOR)
 
     col_medio, col_fecha_arca, col_tipo, col_neto, col_iva, col_total = letras_col
     ultima_fila_datos = rango_datos
@@ -199,7 +214,7 @@ def _armar_cuadro_pivot(ws, df_mes, fila_inicio, col_inicio, titulo,
     ws.cell(row=fila, column=col_inicio, value="Medio Pago")
     c = col_inicio + 1
     for tipo in tipos:
-        ws.cell(row=fila - 0, column=c, value=f"Tipo {tipo}")
+        ws.cell(row=fila - 0, column=c, value="Sin tipo" if tipo is SIN_VALOR else f"Tipo {tipo}")
         ws.merge_cells(start_row=fila, start_column=c, end_row=fila, end_column=c + 2)
         for k, nombre in enumerate(['Neto', 'IVA', 'Total']):
             ws.cell(row=fila + 1, column=c + k, value=nombre)
@@ -220,7 +235,8 @@ def _armar_cuadro_pivot(ws, df_mes, fila_inicio, col_inicio, titulo,
         base = (f'=SUMIFS(${col_valor_letra}$2:${col_valor_letra}${ultima_fila_datos},'
                 f'${col_medio}$2:${col_medio}${ultima_fila_datos},{medio_pago_cell}')
         if tipo_valor is not None:
-            base += f',${col_tipo}$2:${col_tipo}${ultima_fila_datos},"{tipo_valor}"'
+            criterio_tipo = '""' if tipo_valor is SIN_VALOR else f'"{tipo_valor}"'
+            base += f',${col_tipo}$2:${col_tipo}${ultima_fila_datos},{criterio_tipo}'
         if dentro_del_mes:
             base += (f',${col_fecha_arca}$2:${col_fecha_arca}${ultima_fila_datos},">="&DATE({primer_dia.year},{primer_dia.month},{primer_dia.day})'
                       f',${col_fecha_arca}$2:${col_fecha_arca}${ultima_fila_datos},"<="&DATE({ultimo_dia.year},{ultimo_dia.month},{ultimo_dia.day})')
@@ -234,8 +250,12 @@ def _armar_cuadro_pivot(ws, df_mes, fila_inicio, col_inicio, titulo,
             return base
 
     for medio in medios:
-        medio_cell = f"${get_column_letter(col_inicio)}${fila_actual}"
-        ws.cell(row=fila_actual, column=col_inicio, value=medio).font = FONT_NORMAL
+        if medio is SIN_VALOR:
+            medio_cell = '""'
+            ws.cell(row=fila_actual, column=col_inicio, value="(Sin medio de pago)").font = FONT_NORMAL
+        else:
+            medio_cell = f"${get_column_letter(col_inicio)}${fila_actual}"
+            ws.cell(row=fila_actual, column=col_inicio, value=medio).font = FONT_NORMAL
 
         c = col_inicio + 1
         for tipo in tipos:
@@ -368,6 +388,7 @@ def correr_registro_ventas(
         "total":     int(len(df_dep)),
         "sin_local": int(df_dep["Local"].isna().sum()),
         "sin_tipo":  int(df_dep["Tipo"].isna().sum()),
+        "sin_medio_pago": int(df_dep["Medio Pago"].isna().sum()),
         "anio":      anio,
         "mes":       mes,
     }

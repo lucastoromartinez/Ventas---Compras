@@ -191,6 +191,8 @@ elif submodulo_actual == "Ventas Registro":
 
         clase_sin_local = "warn" if stats_hio["sin_local"] > 0 else "metric-card"
         clase_sin_tipo  = "warn" if stats_hio["sin_tipo"]  > 0 else "metric-card"
+        sin_medio       = stats_hio.get("sin_medio_pago", 0)
+        clase_sin_medio = "warn" if sin_medio > 0 else "metric-card"
 
         st.markdown(f"""
         <div class="metric-row">
@@ -205,6 +207,10 @@ elif submodulo_actual == "Ventas Registro":
             <div class="metric-card {clase_sin_tipo}">
                 <div class="metric-value">{stats_hio['sin_tipo']}</div>
                 <div class="metric-label">Sin tipo</div>
+            </div>
+            <div class="metric-card {clase_sin_medio}">
+                <div class="metric-value">{sin_medio}</div>
+                <div class="metric-label">Sin medio de pago</div>
             </div>
         </div>
         """, unsafe_allow_html=True)
