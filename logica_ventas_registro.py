@@ -59,7 +59,9 @@ def depurar_ventas_hio(df_ventas_hio: pd.DataFrame) -> pd.DataFrame:
         if pd.isnull(tipo_comprobante):
             return np.nan
         texto = str(tipo_comprobante)
-        if texto in ["FC A", "FC B", "NC B"]:
+        # B = en blanco (fiscal, informado a ARCA) y N = negro: no es la
+        # letra de la factura, por eso las A van en B.
+        if texto in ["FC A", "NC A", "FC B", "NC B"]:
             return "B"
         elif texto == "FC N":
             return "N"
