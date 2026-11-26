@@ -29,6 +29,9 @@ SECCIONES = [
         ("impuestos", "impuestos", "Impuestos", "Percepciones y retenciones contra sistema", "pages/impuestos.py"),
         ("lector_pdfs", "pdfs", "Lector de PDFs", "Liquidaciones Payway a Excel", "pages/lector_pdfs.py"),
     ]),
+    ("Reporting", [
+        ("reporting", "reporting", "Status de gastos", "Suma la bajada semanal y clasifica el Económico", "pages/reporting.py"),
+    ]),
 ]
 
 COLUMNAS = 4

@@ -25,6 +25,7 @@ PAGES = {
     "pedidosya":      st.Page("pages/pedidosya.py",      title="Pedidos Ya",      icon=":material/shopping_bag:",           url_path="pedidosya"),
     "impuestos":      st.Page("pages/impuestos.py",      title="Impuestos",       icon=":material/policy:",                 url_path="impuestos"),
     "lector_pdfs":    st.Page("pages/lector_pdfs.py",    title="Lector de PDFs",  icon=":material/picture_as_pdf:",         url_path="lector_pdfs"),
+    "reporting":      st.Page("pages/reporting.py",      title="Status de gastos", icon=":material/query_stats:",            url_path="reporting"),
 }
 st.session_state["_pages"] = PAGES
 
@@ -35,6 +36,7 @@ pg = st.navigation({
     "Comprobantes": [PAGES["compras"], PAGES["ventas"]],
     "Conciliaciones": [PAGES["conciliaciones"], PAGES["tesoreria"], PAGES["rappi"], PAGES["pedidosya"]],
     "Impuestos": [PAGES["impuestos"]],
+    "Reporting": [PAGES["reporting"]],
     "Herramientas": [PAGES["lector_pdfs"]],
 })
 pg.run()

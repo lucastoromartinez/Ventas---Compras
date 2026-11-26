@@ -179,6 +179,7 @@ ICONOS = {
     "pedidosya": '<path d="M4 7h16l-1.5 13h-13z"/><path d="M9 7V5a3 3 0 0 1 6 0v2"/>',
     "impuestos": '<path d="M12 3 4 6v6c0 4.5 3.4 8 8 9 4.6-1 8-4.5 8-9V6z"/><path d="m9 12 2 2 4-4"/>',
     "pdfs": '<path d="M6 2h9l5 5v15H6z"/><path d="M14 2v6h6M9 14l2 2 4-4"/>',
+    "reporting": '<path d="M3 3v18h18"/><path d="M7 15l4-4 3 3 5-6"/>',
 }
 
 
