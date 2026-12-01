@@ -859,10 +859,10 @@ def cruzar_facturas_periodo_actual(recaudacion, facturas_periodo_actual, adverte
             candidatas.append(grupo)
             continue
         candidatas.append(grupo.loc[idx_faltante])
-        resto = grupo.drop(index=idx_faltante)
-        if not resto.empty:
-            filas_match.append({"Periodo": periodo, "Nro Factura": None,
-                                "Importe": round(resto["Importe"].sum(), 2), "Haber": haber})
+        # Cruce parcial: las que cruzaron van una por una (ver cruzar_facturas_pendientes).
+        for _, f in grupo.drop(index=idx_faltante).iterrows():
+            filas_match.append({"Periodo": periodo, "Nro Factura": f["Nro Factura"],
+                                "Importe": f["Importe"], "Haber": f["Importe"]})
 
     candidatas.append(sin_periodo)
     df_candidatas = pd.concat(candidatas, ignore_index=True) if candidatas else \
@@ -990,10 +990,12 @@ def cruzar_facturas_pendientes(recaudacion, facturas_pendientes, advertencias=No
             continue
 
         candidatas_etapa2.append(grupo.loc[idx_faltante])
-        resto = grupo.drop(index=idx_faltante)
-        if not resto.empty:
-            filas_match.append({"Periodo": periodo, "Nro Factura": None,
-                                "Importe": round(resto["Importe"].sum(), 2), "Haber": haber})
+        # Cruce parcial del período: las que cruzaron van una por una (con
+        # número). Con 'Nro Factura' vacío actualizar_pendientes_mes_anterior
+        # daría por cobrado el período entero, también las que faltan.
+        for _, f in grupo.drop(index=idx_faltante).iterrows():
+            filas_match.append({"Periodo": periodo, "Nro Factura": f["Nro Factura"],
+                                "Importe": f["Importe"], "Haber": f["Importe"]})
 
     df_candidatas = pd.concat(candidatas_etapa2, ignore_index=True) if candidatas_etapa2 else \
         pd.DataFrame(columns=["Nro Factura", "Periodo", "Importe", "Formato"])
