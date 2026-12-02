@@ -561,12 +561,15 @@ def calcular_total_dean(df_venta_rappi_dep, df_dean_dep):
 
 
 def calcular_total_hio(match_hio_rappi1, falta_rappi_hio2, falta_hio2):
+    """Rappi − HIO abierto por cruce: (Rappi − HIO) de lo cruzado por localizador
+    + Rappi sin HIO − HIO sin Rappi (lo cruzado sin localizador es por importe
+    exacto, da 0). Es igual al total Rappi − total HIO."""
     if match_hio_rappi1.empty and falta_rappi_hio2.empty and falta_hio2.empty:
         return None
-    diferencia_localizador = match_hio_rappi1["Diferencia"].sum()
-    total_falta_hio = falta_rappi_hio2["Venta"].sum()
-    total_falta_rappi = falta_hio2["Venta Neta"].sum()
-    return round(-diferencia_localizador + total_falta_hio - total_falta_rappi, 2)
+    diferencia_localizador = match_hio_rappi1["Diferencia"].sum()   # HIO − Rappi
+    hio_sin_rappi = falta_rappi_hio2["Venta"].sum()
+    rappi_sin_hio = falta_hio2["Venta Neta"].sum()
+    return round(-diferencia_localizador + rappi_sin_hio - hio_sin_rappi, 2)
 
 
 def calcular_venta_dean(df_dean_dep):

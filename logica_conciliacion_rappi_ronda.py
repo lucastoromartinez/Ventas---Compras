@@ -655,7 +655,15 @@ def cruzar_hio(df_venta_rappi_dep, df_hio):
     rappi["_id"] = rappi["ID de la órden"].apply(_id)
     hio["_id"] = hio["Localizador"].apply(_id)
 
-    ventas_hio = hio.dropna(subset=["_id"]).drop_duplicates("_id").set_index("_id")["Venta"]
+    # Un localizador repetido en HIO es la misma orden facturada dos veces: se
+    # cruza el primer documento y los demás van a 'Falta Rappi (sobra HIO)'
+    # (si no, quedaban fuera de todas las hojas y el detalle no cerraba con el
+    # total Rappi − HIO).
+    repetido = hio["_id"].notna() & hio.duplicated("_id", keep="first")
+    hio_rep = hio[repetido].copy()
+    hio = hio[~repetido].copy()
+
+    ventas_hio = hio.dropna(subset=["_id"]).set_index("_id")["Venta"]
     en_ambos = rappi["_id"].isin(ventas_hio.index)
     match_hio_rappi1 = rappi[en_ambos].copy()
     match_hio_rappi1["Importe Hio"] = match_hio_rappi1["_id"].map(ventas_hio)
@@ -681,7 +689,8 @@ def cruzar_hio(df_venta_rappi_dep, df_hio):
     aux = ["_id", "_h", "_m"]
     match_hio2 = falta_rappi_hio1[falta_rappi_hio1["_m"]].drop(columns=aux)
     match_hio_rappi2 = falta_hio1[falta_hio1["_m"]].drop(columns=aux)
-    falta_rappi_hio2 = falta_rappi_hio1[~falta_rappi_hio1["_m"]].drop(columns=aux)
+    falta_rappi_hio2 = pd.concat([falta_rappi_hio1[~falta_rappi_hio1["_m"]].drop(columns=aux),
+                                  hio_rep.drop(columns=["_id"])], ignore_index=False)
     falta_hio2 = falta_hio1[~falta_hio1["_m"]].drop(columns=aux)
     match_hio_rappi1 = match_hio_rappi1.drop(columns=["_id"])
     match_hio = match_hio.drop(columns=["_id"])
