@@ -367,6 +367,31 @@ with tab_conciliacion:
             </div>
             """, unsafe_allow_html=True)
 
+            if c.get('notas_credito') and (c['notas_credito']['nuevas'] or c['notas_credito']['reintegros']
+                                               or c['notas_credito']['registradas']):
+                nc = c['notas_credito']
+                detalle = (f'<div class="liq-detail">Notas de crédito nuevas: {nc["nuevas"]} por {_pesos(nc["total_nuevas"])}'
+                           f' &nbsp;|&nbsp; Refacturación sin liquidación: {_pesos(nc["refacturacion"])}'
+                           f' &nbsp;|&nbsp; Registradas en el mayor este mes: {nc["registradas"]}</div>')
+                detalle += "".join(
+                    f'<div class="liq-detail">{texto} &nbsp;—&nbsp; {_pesos(monto)}</div>'
+                    for texto, monto in nc['reintegros']
+                )
+                st.markdown(
+                    f'<div class="liq-card warn"><div class="liq-id">Notas de crédito y reintegros a cobrar a Rappi</div>{detalle}</div>',
+                    unsafe_allow_html=True
+                )
+
+            if c.get('saldadas_despues'):
+                detalle = "".join(
+                    f'<div class="liq-detail">{nro} &nbsp;—&nbsp; {_pesos(monto)} &nbsp;—&nbsp; registrada el {fecha}</div>'
+                    for nro, monto, fecha in c['saldadas_despues']
+                )
+                st.markdown(
+                    f'<div class="liq-card"><div class="liq-id">Pendientes saldadas después del cierre</div>{detalle}</div>',
+                    unsafe_allow_html=True
+                )
+
             if c['dif_facturas'] or c['dif_pendientes']:
                 st.warning(
                     f"Hay {c['dif_facturas'] + c['dif_pendientes']} factura/s con diferencia "
@@ -555,6 +580,31 @@ with tab_conciliacion:
                 )
                 st.markdown(
                     f'<div class="liq-card warn"><div class="liq-id">Facturas saldadas no cruzadas</div>{detalle}</div>',
+                    unsafe_allow_html=True
+                )
+
+            if s.get('notas_credito') and (s['notas_credito']['nuevas'] or s['notas_credito']['reintegros']
+                                               or s['notas_credito']['registradas']):
+                nc = s['notas_credito']
+                detalle = (f'<div class="liq-detail">Notas de crédito nuevas: {nc["nuevas"]} por {_pesos_ronda(nc["total_nuevas"])}'
+                           f' &nbsp;|&nbsp; Refacturación sin liquidación: {_pesos_ronda(nc["refacturacion"])}'
+                           f' &nbsp;|&nbsp; Registradas en el mayor este mes: {nc["registradas"]}</div>')
+                detalle += "".join(
+                    f'<div class="liq-detail">{texto} &nbsp;—&nbsp; {_pesos_ronda(monto)}</div>'
+                    for texto, monto in nc['reintegros']
+                )
+                st.markdown(
+                    f'<div class="liq-card warn"><div class="liq-id">Notas de crédito y reintegros a cobrar a Rappi</div>{detalle}</div>',
+                    unsafe_allow_html=True
+                )
+
+            if s.get("saldadas_despues"):
+                detalle = "".join(
+                    f'<div class="liq-detail">{nro} &nbsp;—&nbsp; {_pesos_ronda(monto)} &nbsp;—&nbsp; registrada el {fecha}</div>'
+                    for nro, monto, fecha in s["saldadas_despues"]
+                )
+                st.markdown(
+                    f'<div class="liq-card"><div class="liq-id">Pendientes saldadas después del cierre</div>{detalle}</div>',
                     unsafe_allow_html=True
                 )
 

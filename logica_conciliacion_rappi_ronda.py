@@ -104,6 +104,23 @@ from logica_conciliacion_rappi import (
     leer_movimientos_banco_rappi,
     extraer_sin_liquidacion_pendientes,
     cruzar_liquidaciones_con_banco,
+    # Facturas saldadas después del cierre (informativo)
+    HOJA_SALDADAS,
+    mayor_posterior_al_cierre,
+    buscar_saldadas_despues_del_cierre,
+    anotar_saldadas,
+    # Notas de crédito, reintegros y reemplazo en bloques de meses anteriores
+    TITULO_REINTEGROS,
+    HOJA_NOTAS_CREDITO,
+    extraer_nc_pendientes,
+    filas_nc_para_bloque,
+    preparar_notas_credito,
+    reintegro_del_mes,
+    cobrar_reintegros_con_banco,
+    hoja_notas_credito,
+    resumen_notas_credito,
+    reemplazar_en_algun_bloque,
+    _fmt_ar as _fmt_ar_easa,
 )
 
 
@@ -112,6 +129,7 @@ MESES_ES = ["", "Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio", "Julio",
 
 TOL_FACTURAS = 0.01
 TOL_ACREDITACIONES = 5
+CUIT_RONDA = "30717516288"   # los comprobantes emitidos a otro CUIT se descartan
 
 PAT_LIQ_CUADRO = re.compile(r'^Liquidacion (\d{2})/(\d{2})/(\d{4}) a (\d{2})/(\d{2})/(\d{4})$')
 PAT_FECHA_PAGO = re.compile(r'^Fecha de Pago (\d{2})/(\d{2})/(\d{4})$')
@@ -434,8 +452,8 @@ def aplicar_facturas_atrasadas_ronda(pendientes, liqs_sin_factura, atrasadas, an
     EASA: período + total (margen 2%), y la diferencia va a 'Diferencia
     Percepción de IVA'. Devuelve (pendientes, nros_reemplazados, liqs_restantes)."""
     if not liqs_sin_factura or atrasadas.empty:
-        return pendientes, [], liqs_sin_factura
-    restantes, reemplazadas = list(liqs_sin_factura), []
+        return pendientes, [], liqs_sin_factura, []
+    restantes, reemplazadas, no_agregar = list(liqs_sin_factura), [], []
     for _, fac in atrasadas.iterrows():
         importe = round(float(fac["Importe"]), 2)
         cand = [l for l in restantes if l["Periodo"] == fac["Periodo"]
@@ -448,14 +466,12 @@ def aplicar_facturas_atrasadas_ronda(pendientes, liqs_sin_factura, atrasadas, an
                             f"del {fac['Periodo']}; no se reemplazó, revisar a mano.")
             continue
         liq = cand[0]
-        rango = _ubicar_bloque_ronda(pendientes, liq, anio, mes)
-        if rango is None:
-            _avisar(avisos, f"Factura atrasada {fac['Nro Factura']}: no se encontró el bloque de "
-                            f"pendientes de {liq['Liquidacion']}; revisar a mano.")
-            continue
-        nuevo = _reemplazar_en_bloque(pendientes, rango, liq, fac["Nro Factura"], fac["Periodo"],
-                                      importe, avisos)
+        nuevo = reemplazar_en_algun_bloque(
+            pendientes, _ubicar_bloque_ronda(pendientes, liq, anio, mes), liq,
+            fac["Nro Factura"], fac["Periodo"], importe, avisos)
         if nuevo is None:
+            # Sus conceptos siguen pendientes: agregarla la contaría dos veces.
+            no_agregar.append(fac["Nro Factura"])
             continue
         pendientes = nuevo
         restantes.remove(liq)
@@ -463,7 +479,7 @@ def aplicar_facturas_atrasadas_ronda(pendientes, liqs_sin_factura, atrasadas, an
         _avisar(avisos, f"Factura atrasada {fac['Nro Factura']} reemplazó los conceptos de "
                         f"{liq['Tienda']} {liq['Liquidacion']} ({liq['Tipo']}); diferencia de "
                         f"percepción de IVA {importe - liq['Total']:,.2f}.")
-    return pendientes, reemplazadas, restantes
+    return pendientes, reemplazadas, restantes, no_agregar
 
 
 def extraer_conceptos_cuadro_conceptos(cuadro_conceptos):
@@ -1016,14 +1032,19 @@ def armar_pendientes(pendientes_mes_anterior, anio, mes, filas_a_sacar, sobrante
     sin_liq = [(r.Concepto, round(r.Importe, 2))
                for r in acreditaciones.get("sin_liquidacion", pd.DataFrame(columns=["Concepto", "Importe"])).itertuples()]
     gastos_sig = agrupar_conceptos(conc_sig) + fact_sig
+    # Reintegros de Rappi a cobrar (notas de crédito sin refacturar): en negativo,
+    # como las liquidaciones; suman al saldo a acreditar.
+    reintegros = [(t, round(m, 2)) for t, m in acreditaciones.get("reintegros", [])]
     saldo_acreditar = round(-sum(m for _, m in liqs) - sum(m for _, m in sin_liq)
-                            - sum(m for _, m in gastos_sig), 2)
+                            - sum(m for _, m in gastos_sig) - sum(m for _, m in reintegros), 2)
     partes += [
         _bloque(df, [(f"Acreditaciones de {mes_nombre} Registradas en {mes_sig} ( {_fmt_ar(saldo_acreditar)} )", None)]),
         _filas_vacias(df, 1), _bloque(df, liqs), _filas_vacias(df, 2),
     ]
     if sin_liq:
         partes += [_bloque(df, [(TITULO_SIN_LIQUIDACION, None)] + sin_liq), _filas_vacias(df, 2)]
+    if reintegros:
+        partes += [_bloque(df, [(TITULO_REINTEGROS, None)] + reintegros), _filas_vacias(df, 2)]
     partes += [
         _bloque(df, [("Gastos Faltan Registrar ", None)] + gastos_sig), _filas_vacias(df, 2),
     ]
@@ -1142,6 +1163,7 @@ def exportar_conciliacion(pendientes, hojas_datos):
                 ws.cell(fila, 4).number_format = "#,##0.00"
         ws.column_dimensions["B"].width = 80
         ws.column_dimensions["D"].width = 18
+        ws.column_dimensions["E"].width = 34
     buf.seek(0)
     return buf
 
@@ -1179,6 +1201,7 @@ def correr_conciliacion_rappi_ronda(archivos_liq, archivos_pdf, archivo_recaudac
     piezas = procesar_rappi(
         [_como_archivo(datos, nombre) for nombre, datos in liq_datos],
         [_como_archivo(datos, nombre) for nombre, datos in pdf_datos],
+        cuit_sociedad=CUIT_RONDA,
     )
     avisos.extend(piezas['advertencias'])
     cuadro = cuadro_conceptos_a_df(piezas['cuadro_filas'])
@@ -1196,6 +1219,10 @@ def correr_conciliacion_rappi_ronda(archivos_liq, archivos_pdf, archivo_recaudac
     recaudacion = _leer_reporte(archivo_recaudacion, 'Cuenta recaudación Rappi (mayor)',
                                 [('comentario',), ('haber',), ('saldo',), ('sufactura',)])
     recaudacion.columns = [str(c).strip() for c in recaudacion.columns]
+    # Lo posterior al cierre no entra al mes, pero se guarda para informar qué
+    # facturas pendientes se registraron después.
+    mayor_posterior = mayor_posterior_al_cierre(recaudacion, anio, mes)
+    recaudacion_completa = recaudacion
     recaudacion = filtrar_mayor_hasta_fin_de_mes(recaudacion, anio, mes, avisos)
     pendientes = _leer_pendientes(archivo_pendientes_mes_anterior,
                                   'Cuadro de pendientes del mes anterior')
@@ -1230,9 +1257,23 @@ def correr_conciliacion_rappi_ronda(archivos_liq, archivos_pdf, archivo_recaudac
     facturas_mes = extraer_facturas_cuadro_conceptos(cuadro)
     facturas_mes, atrasadas = separar_facturas_no_asignadas(
         facturas_mes, extraer_facturas_pendientes(pendientes), anio, mes, avisos)
-    pendientes, reemplazadas, liqs_siguen_sin_factura = aplicar_facturas_atrasadas_ronda(
+    pendientes, reemplazadas, liqs_siguen_sin_factura, no_agregar = aplicar_facturas_atrasadas_ronda(
         pendientes, liqs_anteriores_sin_factura, atrasadas, anio, mes, avisos)
-    atrasadas = atrasadas[~atrasadas["Nro Factura"].isin(reemplazadas)].reset_index(drop=True)
+    atrasadas = atrasadas[~atrasadas["Nro Factura"].isin(list(reemplazadas) + list(no_agregar))
+                          ].reset_index(drop=True)
+
+    # Notas de crédito: las del pendientes que se registraron en el Debe del mes
+    # salen; las nuevas van al bloque del mes. Reintegro del mes = notas de
+    # crédito − facturas atrasadas que ninguna liquidación descontó.
+    ncs_nuevas, ncs_registradas, reintegros = preparar_notas_credito(
+        pendientes, piezas, recaudacion, anio, mes, avisos)
+    ncs_ant = extraer_nc_pendientes(pendientes)
+    filas_nc_registradas = set(ncs_ant.loc[ncs_ant["Nro Factura"].isin(ncs_registradas["Nro Factura"]), "Fila"])
+    refacturacion = atrasadas[["Nro Factura", "Periodo", "Importe"]]
+    reintegro = reintegro_del_mes(ncs_nuevas, refacturacion, anio, mes)
+    if reintegro:
+        reintegros.append(reintegro)
+        _avisar(avisos, f"{reintegro[0]}: {_fmt_ar_easa(abs(reintegro[1]))}.")
     facturas_pend = extraer_facturas_pendientes(pendientes)
     mayor = preparar_mayor(recaudacion, anio, mes, avisos)
     match_mes, falta_mes, dif_mes, consumidas = cruzar_facturas(
@@ -1252,7 +1293,7 @@ def correr_conciliacion_rappi_ronda(archivos_liq, archivos_pdf, archivo_recaudac
             **{"Fecha de Pago": pd.Timestamp(anio, mes, calendar.monthrange(anio, mes)[1])})],
             ignore_index=True)
     falta_pend = falta_pend.drop(index=pagadas)
-    filas_a_sacar = set(facturas_pend["Fila"]) - set(falta_pend["Fila"])
+    filas_a_sacar = (set(facturas_pend["Fila"]) - set(falta_pend["Fila"])) | filas_nc_registradas
 
     # Acreditaciones
     acred_ant = extraer_acreditaciones_pendientes(pendientes)
@@ -1281,6 +1322,8 @@ def correr_conciliacion_rappi_ronda(archivos_liq, archivos_pdf, archivo_recaudac
         acred["faltantes"] = no_cob[no_cob["_origen"] == "anterior"][["Concepto", "Importe"]]
         acred["siguiente"] = no_cob[no_cob["_origen"] == "corriente"][["Concepto", "Importe"]]
         acred["sin_liquidacion"] = cruce_banco["sin_liquidacion"]
+        reintegros, acred["sin_liquidacion"] = cobrar_reintegros_con_banco(
+            reintegros, acred["sin_liquidacion"], avisos)
         acred["banco"] = cruce_banco["total_banco"]
         acred["diferencia"] = cruce_banco["diferencia"]
     elif len(sin_liq_ant):
@@ -1289,8 +1332,10 @@ def correr_conciliacion_rappi_ronda(archivos_liq, archivos_pdf, archivo_recaudac
 
     # Pendientes
     conceptos = extraer_conceptos_cuadro_conceptos(cuadro)
+    acred["reintegros"] = reintegros
     pendientes_nuevo = armar_pendientes(
-        pendientes, anio, mes, filas_a_sacar, sobrantes, conceptos, falta_mes, acred,
+        pendientes, anio, mes, filas_a_sacar, sobrantes, conceptos,
+        pd.concat([falta_mes, filas_nc_para_bloque(ncs_nuevas, anio, mes)], ignore_index=True), acred,
         ventas_sistema=[("HIO", hio["venta_sistema"]), ("Atalaya", atalaya["venta_sistema"])],
         diferencias_venta=[
             ("Diferencia en Venta Atalaya", atalaya["diferencia"]),
@@ -1300,12 +1345,28 @@ def correr_conciliacion_rappi_ronda(archivos_liq, archivos_pdf, archivo_recaudac
         avisos=avisos,
     )
 
+    # Informativo: facturas que quedan pendientes y ya aparecen en el mayor
+    # después del cierre.
+    saldadas = buscar_saldadas_despues_del_cierre(
+        mayor_posterior, extraer_facturas_pendientes(pendientes_nuevo))
+    saldadas_nc = buscar_saldadas_despues_del_cierre(
+        mayor_posterior, extraer_nc_pendientes(pendientes_nuevo), columna="Debe")
+    if len(saldadas_nc):
+        saldadas = pd.concat([saldadas, saldadas_nc], ignore_index=True)
+    pendientes_nuevo = anotar_saldadas(pendientes_nuevo, saldadas)
+    if len(saldadas):
+        _avisar(avisos, f"{len(saldadas)} factura/s pendiente/s ya aparecen registradas en el mayor "
+                        f"después del cierre (ver columna E y la hoja '{HOJA_SALDADAS}').")
+
+    hoja_nc = hoja_notas_credito(ncs_nuevas, ncs_registradas, recaudacion_completa)
     hojas = [
         ("Mayor", recaudacion),
         # El mes siguiente la lee para reemplazar los conceptos de las
         # liquidaciones que hoy quedan sin factura.
         ("Cuadro de conceptos", cuadro_conceptos_con_arrastre(cuadro, liqs_siguen_sin_factura)),
-    ] + ([("Cruce banco", cruce_banco["detalle"])] if cruce_banco is not None else []) + [
+    ] + ([(HOJA_SALDADAS, saldadas)] if len(saldadas) else []) + (
+        [(HOJA_NOTAS_CREDITO, hoja_nc)] if len(hoja_nc) else []) + (
+        [("Cruce banco", cruce_banco["detalle"])] if cruce_banco is not None else []) + [
         ("Atalaya", reporte_atalaya),
         ("HIO Combinado", df_hio),
         ("Rappi", df_venta_rappi_dep),
@@ -1349,6 +1410,11 @@ def correr_conciliacion_rappi_ronda(archivos_liq, archivos_pdf, archivo_recaudac
         "facturas_pendientes": {"match": len(match_pend) + len(pagadas), "falta": len(falta_pend),
                                 "diferencias": len(dif_pend)},
         "facturas_saldadas_no_cruzadas": sobrantes,
+        "notas_credito": resumen_notas_credito(ncs_nuevas, ncs_registradas, refacturacion, reintegros),
+        "saldadas_despues": [
+            (s["Nro Factura"], s["Importe"],
+             pd.Timestamp(s["Fecha"]).strftime("%d/%m/%Y") if pd.notna(s["Fecha"]) else "")
+            for _, s in saldadas.iterrows()],
         "acreditaciones": {"mayor": acred["total_mayor"], "esperado": acred["esperado"],
                            "diferencia": acred["diferencia"],
                            "faltantes": len(acred["faltantes"]), "negativas": len(acred["negativas"]),

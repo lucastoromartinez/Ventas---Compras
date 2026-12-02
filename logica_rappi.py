@@ -359,12 +359,37 @@ def _parse_factura_nueva(words, nombre_archivo=None):
     }
 
 
+PATRON_NOTA_CREDITO = re.compile(r'NOTA\s+DE\s+CR[ÉE]DITO', re.IGNORECASE)
+
+
+def _datos_comprobante(words):
+    """Tipo de comprobante ('FC' o 'NC'), factura que anula una nota de
+    crédito ('Factura por Cobrar #A-0002-…') y CUIT del cliente."""
+    texto = ' '.join(w['text'] for w in words)
+    es_nc = bool(PATRON_NOTA_CREDITO.search(texto))
+    anulada = re.search(r'Factura\s+por\s+Cobrar\s*#\s*(A-\d{4}-\d{8})', texto, re.IGNORECASE)
+    cuit = re.search(r'(?:DNI/)?CUIT:\s*(\d{2}-?\d{8}-?\d)', texto)
+    return {
+        'comprobante':     'NC' if es_nc else 'FC',
+        'factura_anulada': anulada.group(1) if (es_nc and anulada) else None,
+        'cuit_cliente':    cuit.group(1).replace('-', '') if cuit else None,
+    }
+
+
 def _parse_factura(file_obj, nombre_archivo=None):
     with pdfplumber.open(io.BytesIO(file_obj.read())) as pdf:
         words = pdf.pages[0].extract_words()
 
+    datos = _datos_comprobante(words)
     if _es_formato_nuevo(words):
-        return _parse_factura_nueva(words, nombre_archivo)
+        factura = _parse_factura_nueva(words, nombre_archivo)
+    else:
+        factura = _parse_factura_vieja(words, nombre_archivo)
+    factura.update(datos)
+    return factura
+
+
+def _parse_factura_vieja(words, nombre_archivo=None):
 
     COL ={'cod':(36,115), 'cant':(115,158), 'desc':(158,379),
            'imp':(379,440), 'punit':(400,500), 'ptotal':(500,600)}
@@ -1124,10 +1149,13 @@ def cuadro_conceptos_a_df(cuadro_filas):
     return pd.DataFrame(registros, columns=['Concepto', 'Monto'])
 
 
-def procesar_rappi(archivos_liq, archivos_pdf):
+def procesar_rappi(archivos_liq, archivos_pdf, cuit_sociedad=None):
     """Corre el cruce de facturas contra liquidaciones y devuelve todas las
     piezas resultantes, sin escribir nada. `correr_rappi` arma el zip con esto,
-    y la conciliación lo reusa para seguir trabajando sobre el cuadro."""
+    y la conciliación lo reusa para seguir trabajando sobre el cuadro.
+    Con cuit_sociedad, los comprobantes emitidos a otro CUIT se descartan.
+    Las notas de crédito no se asignan a liquidaciones: van aparte en
+    'notas_credito' para que la conciliación las trate."""
     liquidaciones = importar_liquidaciones(archivos_liq)
     liquidaciones = depurar_liquidaciones(liquidaciones)
 
@@ -1136,7 +1164,26 @@ def procesar_rappi(archivos_liq, archivos_pdf):
     facturas = importar_facturas(archivos_pdf)
     facturas = depurar_facturas(facturas)
 
+    advertencias_previas = []
+    otra_sociedad = []
+    if cuit_sociedad:
+        otra_sociedad = [f for f in facturas
+                         if f.get('cuit_cliente') and f['cuit_cliente'] != str(cuit_sociedad)]
+        for f in otra_sociedad:
+            advertencias_previas.append(
+                f"{f['nro_factura']} está emitida a otro CUIT ({f['cuit_cliente']}): no es de esta "
+                "sociedad y no se usa.")
+        facturas = [f for f in facturas if f not in otra_sociedad]
+
+    notas_credito = [f for f in facturas if f.get('comprobante') == 'NC']
+    facturas = [f for f in facturas if f.get('comprobante') != 'NC']
+    for nc in notas_credito:
+        anula = f" (anula {nc['factura_anulada']})" if nc.get('factura_anulada') else ""
+        advertencias_previas.append(
+            f"{nc['nro_factura']} es una nota de crédito{anula}: no se asigna a liquidaciones.")
+
     liquidaciones, advertencias, facturas_sin_asignar = asignar_facturas(facturas, liquidaciones)
+    advertencias = advertencias_previas + advertencias
     liquidaciones, df_resumen = procesar_liquidaciones(liquidaciones)
 
     cuadro_filas = construir_cuadro_conceptos(liquidaciones, facturas_sin_asignar)
@@ -1144,6 +1191,8 @@ def procesar_rappi(archivos_liq, archivos_pdf):
     return {
         'liquidaciones':         liquidaciones,
         'facturas':              facturas,
+        'notas_credito':         notas_credito,
+        'facturas_otra_sociedad': otra_sociedad,
         'facturas_sin_asignar':  facturas_sin_asignar,
         'advertencias':          advertencias,
         'df_resumen':            df_resumen,
