@@ -487,7 +487,13 @@ def cruzar_hio(df_hio, df_venta_rappi_dep):
         df_rappi_hio["Importe Hio"] - df_rappi_hio["Venta Neta"]
     ).round(2)
 
-    match_hio = df_hio[df_hio["_matched"]].drop(columns="_matched")
+    # Un localizador repetido en HIO es la misma orden facturada dos veces: el
+    # primer documento cruza y los demás quedan en falta, marcados para que el
+    # cruce por fecha + monto no los empareje con otra orden.
+    usados = set(df_hio.loc[df_hio["_matched"], "Localizador"].dropna())
+    df_hio["_repetido"] = ~df_hio["_matched"] & df_hio["Localizador"].isin(usados)
+
+    match_hio = df_hio[df_hio["_matched"]].drop(columns=["_matched", "_repetido"])
     match_hio_rappi1 = df_rappi_hio[df_rappi_hio["_matched"]].drop(columns="_matched")
     falta_rappi_hio1 = df_hio[~df_hio["_matched"]].drop(columns="_matched")
     falta_hio1 = df_rappi_hio[~df_rappi_hio["_matched"]].drop(
@@ -522,7 +528,12 @@ def cruzar_hio_fecha_venta(falta_rappi_hio1, falta_hio1):
     df_rappi["_matched"] = False
     df_rappi["Importe Hio"] = np.nan
 
+    if "_repetido" not in df_hio.columns:
+        df_hio["_repetido"] = False
+
     for i, row_hio in df_hio.iterrows():
+        if row_hio["_repetido"]:
+            continue   # localizador repetido en HIO: va directo a falta
         candidatos = df_rappi[
             (df_rappi["Fecha"] == row_hio["Fecha"]) &
             (df_rappi["Venta Neta"] == row_hio["Venta"]) &
@@ -542,9 +553,9 @@ def cruzar_hio_fecha_venta(falta_rappi_hio1, falta_hio1):
 
     df_rappi["Diferencia"] = (df_rappi["Importe Hio"] - df_rappi["Venta Neta"]).round(2)
 
-    match_hio2 = df_hio[df_hio["_matched"]].drop(columns=["_matched", "_hora_td"])
+    match_hio2 = df_hio[df_hio["_matched"]].drop(columns=["_matched", "_hora_td", "_repetido"])
     match_hio_rappi2 = df_rappi[df_rappi["_matched"]].drop(columns=["_matched", "_hora_td"])
-    falta_rappi_hio2 = df_hio[~df_hio["_matched"]].drop(columns=["_matched", "_hora_td"])
+    falta_rappi_hio2 = df_hio[~df_hio["_matched"]].drop(columns=["_matched", "_hora_td", "_repetido"])
     falta_hio2 = df_rappi[~df_rappi["_matched"]].drop(
         columns=["_matched", "_hora_td", "Importe Hio", "Diferencia"])
 
