@@ -69,6 +69,7 @@ from openpyxl.styles import Font, PatternFill
 from logica_rappi import (
     construir_stats_rappi,
     cuadro_conceptos_a_df,
+    diferencias_por_concepto,
     escribir_salidas_rappi,
     procesar_rappi,
 )
@@ -1600,6 +1601,7 @@ _ANCLA = {"servicios": _normalizar("Uso y alquiler de plataforma Rappi"),
 TITULO_LIQ_ANTERIORES = "Liquidaciones de meses anteriores sin factura"
 TOLERANCIA_FACTURA_ATRASADA = 0.02     # 2% del total de la factura
 LINEA_DIFERENCIA_PERCEPCION = "Diferencia Percepción de IVA"
+LINEA_DIFERENCIA_SIN_IDENTIFICAR = "Diferencia sin identificar"
 
 
 def _leer_cuadro_conceptos_anterior(archivo, advertencias=None):
@@ -1696,10 +1698,33 @@ def _ubicar_bloque_destino(df, liq, anio, mes_numero):
     return _rango_bloque(df, idx[-1]) if idx else None
 
 
-def _reemplazar_en_bloque(df, rango, liq, nro, periodo_factura, importe, advertencias):
+def partes_diferencia(liq, nro, periodo_factura, importe, diferencias=None):
+    """Renglones en que se abre la diferencia factura − conceptos: los
+    explicados por concepto (diferencias_por_concepto) y, si queda resto, uno
+    'Diferencia sin identificar <factura> <período>' propio de la factura."""
+    diferencia = round(importe - liq["Total"], 2)
+    partes = [(r, round(m, 2)) for r, m in (diferencias or [])]
+    resto = round(diferencia - sum(m for _, m in partes), 2)
+    if abs(resto) >= 0.01 or (abs(resto) >= 0.005 and not partes):
+        partes.append((f"{LINEA_DIFERENCIA_SIN_IDENTIFICAR} {nro} {periodo_factura}", resto))
+    elif abs(resto) >= 0.005:
+        # Redondeo: al renglón más grande, así la suma da exacta.
+        k = max(range(len(partes)), key=lambda i: abs(partes[i][1]))
+        partes[k] = (partes[k][0], round(partes[k][1] + resto, 2))
+    return partes
+
+
+def _texto_partes(partes):
+    return "; ".join(f"{r} {m:,.2f}" for r, m in partes) or "sin diferencia"
+
+
+def _reemplazar_en_bloque(df, rango, liq, nro, periodo_factura, importe, advertencias,
+                          diferencias=None):
     """Saca del bloque los conceptos de la liquidación, agrega la factura y la
-    diferencia de percepción de IVA. Devuelve el df nuevo o None si los
-    conceptos no están en el bloque (no toca nada)."""
+    diferencia: un renglón por concepto (se suma al que ya exista, p.ej.
+    'Diferencia Percepción de IVA') y lo no explicado en 'Diferencia sin
+    identificar <factura>'. Devuelve el df nuevo o None si los conceptos no
+    están en el bloque (no toca nada)."""
     ini, fin = rango
     filas = [(df.iloc[i, 1], df.iloc[i, 3]) for i in range(ini, fin)]
     # Títulos al principio del bloque (filas sin monto)
@@ -1732,13 +1757,14 @@ def _reemplazar_en_bloque(df, rango, liq, nro, periodo_factura, importe, adverte
 
     items = [it for it in items if abs(it[1]) >= 0.005]
 
-    diferencia = round(importe - liq["Total"], 2)
     items.append([f"{nro} {periodo_factura}", -round(importe, 2)])
-    linea_dif = next((it for it in items if _normalizar(it[0]) == _normalizar(LINEA_DIFERENCIA_PERCEPCION)), None)
-    if linea_dif is not None:
-        linea_dif[1] += diferencia
-    elif abs(diferencia) >= 0.005:
-        items.append([LINEA_DIFERENCIA_PERCEPCION, diferencia])
+    for rotulo, monto in partes_diferencia(liq, nro, periodo_factura, importe, diferencias):
+        linea = next((it for it in items if _normalizar(it[0]) == _normalizar(rotulo)), None)
+        if linea is not None:
+            linea[1] += monto
+        else:
+            items.append([rotulo, monto])
+    items = [it for it in items if abs(it[1]) >= 0.005]
 
     items.sort(key=lambda it: it[0].casefold())
     nuevo = _bloque(df, [t for t, _ in titulos] + [t for t, _ in items],
@@ -1747,11 +1773,13 @@ def _reemplazar_en_bloque(df, rango, liq, nro, periodo_factura, importe, adverte
 
 
 def aplicar_facturas_atrasadas(pendientes, liqs_sin_factura, facturas_periodo_actual,
-                               anio, mes_numero, advertencias=None):
+                               anio, mes_numero, advertencias=None, detalle_facturas=None):
     """Hace el reemplazo que se hacía a mano: cuando llega la factura de una
     liquidación de un mes anterior, saca del pendientes los conceptos que esa
     factura cubre, pone la factura con su período y suma la diferencia a
-    'Diferencia Percepción de IVA'. La factura queda como pendiente y después
+    un renglón por concepto ('Diferencia <concepto>', con el detalle del PDF
+    en detalle_facturas: {nro: (tipo, df)}) y lo no explicado en 'Diferencia
+    sin identificar <factura>'. La factura queda como pendiente y después
     se cruza contra el mayor como cualquier otra.
     Si la liquidación tiene sus conceptos pendientes pero no se pueden
     reemplazar, la factura no se agrega (quedaría contada dos veces).
@@ -1795,9 +1823,10 @@ def aplicar_facturas_atrasadas(pendientes, liqs_sin_factura, facturas_periodo_ac
             continue
         liq = candidatas[0]
 
+        difs = diferencias_de_factura(detalle_facturas, fac["Nro Factura"], liq)
         nuevo = reemplazar_en_algun_bloque(
             pendientes, _ubicar_bloque_destino(pendientes, liq, anio, mes_numero),
-            liq, fac["Nro Factura"], fac["Periodo"], importe, advertencias)
+            liq, fac["Nro Factura"], fac["Periodo"], importe, advertencias, difs)
         if nuevo is None:
             # Sus conceptos siguen pendientes: si se agregara la factura, quedaría
             # contada dos veces.
@@ -1808,14 +1837,35 @@ def aplicar_facturas_atrasadas(pendientes, liqs_sin_factura, facturas_periodo_ac
         reemplazadas.append(fac["Nro Factura"])
         _avisar(advertencias,
                 f"Factura atrasada {fac['Nro Factura']} reemplazó los conceptos de {liq['Tienda']} "
-                f"{liq['Liquidacion']} ({liq['Tipo']}); diferencia de percepción de IVA "
-                f"{importe - liq['Total']:,.2f}.")
+                f"{liq['Liquidacion']} ({liq['Tipo']}); diferencia {importe - liq['Total']:,.2f}: "
+                + _texto_partes(partes_diferencia(liq, fac['Nro Factura'], fac['Periodo'], importe, difs)) + ".")
 
     return pendientes, reemplazadas, restantes, no_agregar
 
 
+def clave_nro_factura(nro):
+    """'A-0002-02046013' / '0002-02046013' / 'FC 2-2046013' -> '02046013'."""
+    m = re.search(r'(\d+)\D*$', str(nro or ''))
+    return m.group(1)[-8:].zfill(8) if m else str(nro)
+
+
+def detalle_de_facturas(facturas):
+    """{clave del número: (tipo, df de líneas)} de las facturas leídas del PDF."""
+    return {clave_nro_factura(f.get('nro_factura')): (f.get('tipo'), f.get('df'))
+            for f in (facturas or []) if f.get('nro_factura')}
+
+
+def diferencias_de_factura(detalle_facturas, nro, liq):
+    """Diferencias por concepto de la factura contra la liquidación, o [] si
+    no hay detalle del PDF (todo queda como 'sin identificar')."""
+    tipo_df = (detalle_facturas or {}).get(clave_nro_factura(nro))
+    if not tipo_df or tipo_df[1] is None:
+        return []
+    return diferencias_por_concepto(tipo_df[1], liq["Tipo"], liq["Conceptos"])
+
+
 def reemplazar_en_algun_bloque(pendientes, rango_principal, liq, nro, periodo, importe,
-                               advertencias=None):
+                               advertencias=None, diferencias=None):
     """Prueba el reemplazo en el bloque esperado y, si ahí no están los
     conceptos, en los otros bloques del mes de la liquidación (una liquidación
     de dos meses atrás tiene sus conceptos en 'Gastos Faltan Registrar
@@ -1826,7 +1876,8 @@ def reemplazar_en_algun_bloque(pendientes, rango_principal, liq, nro, periodo, i
         if rango in vistos:
             continue
         vistos.add(rango)
-        nuevo = _reemplazar_en_bloque(pendientes, rango, liq, nro, periodo, importe, avisos_intento)
+        nuevo = _reemplazar_en_bloque(pendientes, rango, liq, nro, periodo, importe, avisos_intento,
+                                      diferencias)
         if nuevo is not None:
             return nuevo
     _avisar(advertencias,
@@ -2754,7 +2805,7 @@ def correr_conciliacion_rappi_easa(archivos_liq, archivos_pdf, archivo_hio_docum
     (pendientes_mes_anterior, facturas_reemplazadas,
      liqs_siguen_sin_factura, facturas_no_agregar) = aplicar_facturas_atrasadas(
         pendientes_mes_anterior, liqs_anteriores_sin_factura, facturas_periodo_actual,
-        anio, mes, advertencias)
+        anio, mes, advertencias, detalle_de_facturas(piezas.get('facturas')))
     facturas_periodo_actual = facturas_periodo_actual[
         ~facturas_periodo_actual["Nro Factura"].isin(facturas_no_agregar)].reset_index(drop=True)
 

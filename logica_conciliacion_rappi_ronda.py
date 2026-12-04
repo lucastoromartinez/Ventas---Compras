@@ -120,6 +120,10 @@ from logica_conciliacion_rappi import (
     hoja_notas_credito,
     resumen_notas_credito,
     reemplazar_en_algun_bloque,
+    diferencias_de_factura,
+    detalle_de_facturas,
+    partes_diferencia,
+    _texto_partes,
     _fmt_ar as _fmt_ar_easa,
 )
 
@@ -446,11 +450,12 @@ def _ubicar_bloque_ronda(df, liq, anio, mes):
     return ini, fin
 
 
-def aplicar_facturas_atrasadas_ronda(pendientes, liqs_sin_factura, atrasadas, anio, mes, avisos=None):
+def aplicar_facturas_atrasadas_ronda(pendientes, liqs_sin_factura, atrasadas, anio, mes, avisos=None,
+                                     detalle_facturas=None):
     """Reemplazo de los conceptos de una liquidación de un mes anterior por su
     factura, cuando la factura llega (lo que se hacía a mano). Misma regla que
-    EASA: período + total (margen 2%), y la diferencia va a 'Diferencia
-    Percepción de IVA'. Devuelve (pendientes, nros_reemplazados, liqs_restantes)."""
+    EASA: período + total (margen 2%); la diferencia se abre por concepto y lo
+    no explicado va a 'Diferencia sin identificar <factura>'. Devuelve (pendientes, nros_reemplazados, liqs_restantes)."""
     if not liqs_sin_factura or atrasadas.empty:
         return pendientes, [], liqs_sin_factura, []
     restantes, reemplazadas, no_agregar = list(liqs_sin_factura), [], []
@@ -466,9 +471,10 @@ def aplicar_facturas_atrasadas_ronda(pendientes, liqs_sin_factura, atrasadas, an
                             f"del {fac['Periodo']}; no se reemplazó, revisar a mano.")
             continue
         liq = cand[0]
+        difs = diferencias_de_factura(detalle_facturas, fac["Nro Factura"], liq)
         nuevo = reemplazar_en_algun_bloque(
             pendientes, _ubicar_bloque_ronda(pendientes, liq, anio, mes), liq,
-            fac["Nro Factura"], fac["Periodo"], importe, avisos)
+            fac["Nro Factura"], fac["Periodo"], importe, avisos, difs)
         if nuevo is None:
             # Sus conceptos siguen pendientes: agregarla la contaría dos veces.
             no_agregar.append(fac["Nro Factura"])
@@ -477,8 +483,10 @@ def aplicar_facturas_atrasadas_ronda(pendientes, liqs_sin_factura, atrasadas, an
         restantes.remove(liq)
         reemplazadas.append(fac["Nro Factura"])
         _avisar(avisos, f"Factura atrasada {fac['Nro Factura']} reemplazó los conceptos de "
-                        f"{liq['Tienda']} {liq['Liquidacion']} ({liq['Tipo']}); diferencia de "
-                        f"percepción de IVA {importe - liq['Total']:,.2f}.")
+                        f"{liq['Tienda']} {liq['Liquidacion']} ({liq['Tipo']}); diferencia "
+                        f"{importe - liq['Total']:,.2f}: "
+                        + _texto_partes(partes_diferencia(liq, fac['Nro Factura'], fac['Periodo'],
+                                                          importe, difs)) + ".")
     return pendientes, reemplazadas, restantes, no_agregar
 
 
@@ -1267,7 +1275,8 @@ def correr_conciliacion_rappi_ronda(archivos_liq, archivos_pdf, archivo_recaudac
     facturas_mes, atrasadas = separar_facturas_no_asignadas(
         facturas_mes, extraer_facturas_pendientes(pendientes), anio, mes, avisos)
     pendientes, reemplazadas, liqs_siguen_sin_factura, no_agregar = aplicar_facturas_atrasadas_ronda(
-        pendientes, liqs_anteriores_sin_factura, atrasadas, anio, mes, avisos)
+        pendientes, liqs_anteriores_sin_factura, atrasadas, anio, mes, avisos,
+        detalle_de_facturas(piezas.get('facturas')))
     atrasadas = atrasadas[~atrasadas["Nro Factura"].isin(list(reemplazadas) + list(no_agregar))
                           ].reset_index(drop=True)
 

@@ -897,6 +897,58 @@ def _rotulo_diferencia(concepto):
     return f'SUM of Diferencia {concepto}'
 
 
+def _regla_linea_factura(tipo, fila):
+    """Regla de CRUCES_POR_CONCEPTO de una línea de factura, o None. Los
+    impuestos se reconocen por la descripción y los ítems por el código."""
+    es_impuesto = fila['Cod'] == 'Detalle de Impuesto'
+    texto = _normalizar(fila['Descripción'] if es_impuesto else fila['Cod'])
+    return next((r for r in CRUCES_POR_CONCEPTO
+                 if r[0] in texto and r[1] in (None, tipo)
+                 and (r[0] in IMPUESTOS_POR_CONCEPTO) == es_impuesto), None)
+
+
+def diferencias_por_concepto(df_factura, tipo, conceptos):
+    """Explica por concepto la diferencia entre una factura y los conceptos de
+    la liquidación que cubre (conceptos = [(concepto, monto)] con el signo del
+    cuadro de conceptos: gasto en positivo). Devuelve [(rótulo, facturado −
+    liquidado)] con un renglón por concepto ('Diferencia IVA Uso y alquiler de
+    plataforma Rappi', 'Diferencia Percepción de IVA'…): las líneas de la
+    factura que van contra los mismos conceptos se suman. Un concepto de la
+    liquidación que la factura no trae da su importe en negativo; una línea de
+    la factura sin concepto en la liquidación, la línea entera. Lo que no
+    explica (p.ej. sin detalle de la factura) lo resuelve quien llama."""
+    grupos = {}   # clave -> [rótulo, facturado, liquidado]
+    if df_factura is not None and len(df_factura):
+        for _, fila in df_factura.iterrows():
+            importe = fila.get('P.Total')
+            if pd.isna(importe):
+                continue
+            regla = _regla_linea_factura(tipo, fila)
+            if regla:
+                clave = tuple(_normalizar(c) for c in regla[2])
+                rotulo = _rotulo_diferencia(regla[2][0])
+            else:
+                texto = fila['Descripción'] if fila['Cod'] == 'Detalle de Impuesto' else fila['Cod']
+                clave = ('#linea', _normalizar(texto))
+                rotulo = _rotulo_diferencia(str(texto).strip())
+            grupos.setdefault(clave, [rotulo, 0.0, 0.0])[1] += float(importe)
+    for concepto, monto in conceptos:
+        n = _normalizar(concepto)
+        clave = next((k for k in grupos if k[0] != '#linea' and n in k), None)
+        if clave is None:
+            regla = next((r for r in CRUCES_POR_CONCEPTO if r[1] in (None, tipo)
+                          and n in [_normalizar(c) for c in r[2]]), None)
+            clave = tuple(_normalizar(c) for c in regla[2]) if regla else (n,)
+            grupos.setdefault(clave, [_rotulo_diferencia(regla[2][0] if regla else concepto), 0.0, 0.0])
+        grupos[clave][2] += float(monto)
+    salida = []
+    for rotulo, facturado, liquidado in grupos.values():
+        dif = round(facturado - liquidado, 2)
+        if abs(dif) >= 0.01:
+            salida.append((re.sub(r'^SUM of ', '', rotulo), dif))
+    return salida
+
+
 def _cruce_lineas_sin_match(lineas, falta_liq):
     """Cruza por concepto las líneas de factura (nro_factura, tipo, fila) que no
     encontraron su importe en la liquidación: cada una se empareja con su
@@ -908,13 +960,7 @@ def _cruce_lineas_sin_match(lineas, falta_liq):
     conceptos = falta_liq['Valores'].map(_concepto_liq)
     match_rows, falta_rows = [], []
 
-    def regla_de(tipo, fila):
-        # Los impuestos se reconocen por la descripción y los ítems por el código.
-        es_impuesto = fila['Cod'] == 'Detalle de Impuesto'
-        texto = _normalizar(fila['Descripción'] if es_impuesto else fila['Cod'])
-        return next((r for r in CRUCES_POR_CONCEPTO
-                     if r[0] in texto and r[1] in (None, tipo)
-                     and (r[0] in IMPUESTOS_POR_CONCEPTO) == es_impuesto), None)
+    regla_de = _regla_linea_factura
 
     def unidades(regla):
         """Filas de la liquidación contra las que se compara la línea: de a una si
