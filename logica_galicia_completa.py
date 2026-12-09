@@ -2243,6 +2243,41 @@ def generar_excel_en_memoria_galicia(falta_mayor8, falta_extracto8,
 # PIPELINE
 # ─────────────────────────────────────────────────────────────────────────────
 
+def separar_anulaciones_mayor(df_mayor_cat, df_extracto, max_dias=31):
+    """Pares del mayor que se anulan entre sí (mismo tercero, importe opuesto al centavo,
+    hasta max_dias) y que el banco NO revirtió (no tiene el importe con los dos signos).
+    Se sacan antes del cruce 0: si no, el cruce 0 aparea uno con el movimiento del banco
+    y el otro queda como pendiente del mayor (9dD nov-26: pago a River 156.123.998,76
+    debitado en el banco y anulado en el mayor con "Devolución Pago" quedaba como
+    ingreso en mayor, cuando lo pendiente es el débito del banco a contabilizar).
+    Devuelve (mayor sin los pares, lista de pares [(idx_pos, idx_neg), ...])."""
+    m = df_mayor_cat
+    imp = pd.to_numeric(m["Importe"], errors="coerce").fillna(0.0).round(2)
+    fecha = pd.to_datetime(m["Fecha"], errors="coerce")
+    terc = m["Tercero"].fillna("").astype(str).str.strip().str.upper() if "Tercero" in m else pd.Series("", index=m.index)
+    coment = m["Comentario"].astype(str) if "Comentario" in m else pd.Series("", index=m.index)
+    cat = m["conciliacion"].astype(str) if "conciliacion" in m else pd.Series("0", index=m.index)
+    apto = (fecha.notna() & (imp != 0) & ~terc.isin(["", "NAN", "NONE"])
+            & ~coment.str.contains("saldo anterior", case=False, na=False)
+            & ~cat.isin(CATEGORIAS_MASIVAS))
+    imp_ext = pd.to_numeric(df_extracto["importe"], errors="coerce").fillna(0.0).round(2)
+
+    def _banco_revirtio(x):
+        return ((imp_ext - x).abs() <= TOL_EXACTO).any() and ((imp_ext + x).abs() <= TOL_EXACTO).any()
+
+    usados, pares = set(), []
+    for ip in imp[apto & (imp > 0)].sort_values(ascending=False).index:
+        cand = imp[apto & (imp < 0) & (terc == terc[ip]) & ((imp + imp[ip]).abs() <= TOL_EXACTO)
+                   & ((fecha - fecha[ip]).abs() <= pd.Timedelta(days=max_dias))]
+        cand = cand[~cand.index.isin(usados)]
+        if cand.empty or _banco_revirtio(imp[ip]):
+            continue
+        ineg = (fecha[cand.index] - fecha[ip]).abs().sort_values().index[0]
+        usados.update([ip, ineg])
+        pares.append((ip, ineg))
+    return m.drop(index=list(usados)), pares
+
+
 def ejecutar_cruces(df_mayor_dep, df_extracto_dep, df_proveedores=None):
     """Corre todos los cruces y devuelve los DataFrames (lo usa también conciliacion_cc.py)."""
     # 2. Categorizar
@@ -2258,8 +2293,12 @@ def ejecutar_cruces(df_mayor_dep, df_extracto_dep, df_proveedores=None):
     df_mayor_cat = categorizar_mayor_v3(df_mayor_cat)
     df_mayor_cat = resolver_acred_generica(df_mayor_cat, df_extracto_cat2)
 
+    # Pago y anulación dentro del mayor que el banco no revirtió: se netean antes de
+    # los cruces, así el movimiento del banco queda pendiente (a contabilizar)
+    df_mayor_cruce, pares_anulados = separar_anulaciones_mayor(df_mayor_cat, df_extracto_sin_acreditaciones)
+
     # 3. Cruces
-    match_mayor,  match_extracto,  falta_extracto,  falta_mayor  = cruzar_mayor_extracto(df_mayor_cat, df_extracto_sin_acreditaciones)
+    match_mayor,  match_extracto,  falta_extracto,  falta_mayor  = cruzar_mayor_extracto(df_mayor_cruce, df_extracto_sin_acreditaciones)
     # Corrección: el cruce con tolerancia trabaja sobre lo que quedó del cruce exacto
     match_mayor1, match_extracto1, falta_extracto1, falta_mayor1 = cruzar_con_tolerancia(
         falta_extracto, falta_mayor, incluir_exactos=True)
@@ -2300,13 +2339,21 @@ def ejecutar_cruces(df_mayor_dep, df_extracto_dep, df_proveedores=None):
         match_acreditaciones, match_acreditaciones_cat, id9)
 
     # 7. Cruces 9 a 15 sobre los faltantes
-    df_match_mayor9, df_match_extracto9, falta_extracto9, falta_mayor9, _ = cruzar_faltantes_adicionales(
+    df_match_mayor9, df_match_extracto9, falta_extracto9, falta_mayor9, id_sig = cruzar_faltantes_adicionales(
         falta_extracto8, falta_mayor8, id10)
     # Los neteos de un mismo lado van a hojas propias, no a Match
     neteos_mayor = df_match_mayor9[df_match_mayor9["match_tipo"].astype(str) == "9"]
     neteos_extracto = df_match_extracto9[df_match_extracto9["match_tipo"].astype(str) == "10"]
     df_match_mayor9 = df_match_mayor9.drop(neteos_mayor.index)
     df_match_extracto9 = df_match_extracto9.drop(neteos_extracto.index)
+    if pares_anulados:
+        filas = []
+        for k, (ip, ineg) in enumerate(pares_anulados):
+            par = df_mayor_cat.loc[[ip, ineg]].copy()
+            par["match_id"] = id_sig + k
+            par["match_tipo"] = "9"
+            filas.append(par)
+        neteos_mayor = pd.concat([neteos_mayor] + filas, ignore_index=True)
 
     # 8. Consolidar (generar_match_definitivo del notebook)
     def _safe_concat(dfs):
@@ -3828,6 +3875,11 @@ def correr_conciliacion_completa(archivo_mayor, archivo_extracto, archivo_concil
     # R3. Pendientes de mayor anteriores que impactaron en el banco este período
     ap.uno_a_uno(ant_m, es_E & per, TOL_CRUCE, "Pendiente anterior impactó en banco")
     ap.combinacion(ant_m, es_E & per, TOL_CRUCE, "Pendiente anterior impactó en banco (suma)", vinculo="categoria")
+    # R3.b Movimiento del banco pendiente de la anterior que el banco revirtió este período
+    #      (p. ej. débito a contabilizar porque el mayor neteó pago y devolución, y la
+    #      transferencia vuelve después): mismo importe con signo contrario y mismo tercero
+    ap.uno_a_uno(ant_e, es_E & per, TOL_CENTAVOS, "Pendiente anterior del banco revertido en banco",
+                 exigir_vinculo=True)
     # R4. Asientos retroactivos contra movimientos del banco del período
     #     (lo del propio período ya lo resolvió el cruce principal, match 0 a 19)
     ap.uno_a_uno(retro_m, es_E & per, TOL_RESIDUAL, "Asiento retroactivo contra banco del período",
