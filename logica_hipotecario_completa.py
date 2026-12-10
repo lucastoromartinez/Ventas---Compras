@@ -1318,7 +1318,8 @@ def leer_conciliacion_anterior(archivo, cuenta=None, saldo_ext_inicio=None, sald
         col_lado = next((c for c in cr.columns if str(c).startswith("lado")), None)
         if col_lado is not None and {"grupo", "origen", "importe"} <= set(cr.columns):
             con_periodo = set(cr.loc[cr["origen"] == "Período", "grupo"])
-            rec = cr[(cr["origen"] == "Pendiente anterior") & cr["grupo"].isin(con_periodo)].copy()
+            # También los retroactivos cruzados contra el banco de su período (ver Galicia completa).
+            rec = cr[cr["origen"].isin(["Pendiente anterior", "Retroactivo"]) & cr["grupo"].isin(con_periodo)].copy()
             if len(rec):
                 rec["importe"] = pd.to_numeric(rec["importe"], errors="coerce").round(2)
                 rec["lado"] = rec[col_lado].astype(str).str.strip()
@@ -1326,8 +1327,10 @@ def leer_conciliacion_anterior(archivo, cuenta=None, saldo_ext_inicio=None, sald
                 rec["seccion"] = np.select(
                     [(rec["lado"] == "M") & positivo, rec["lado"] == "M", positivo],
                     ["ING_MAYOR", "SAL_MAYOR", "CRED_BANCO"], "DEB_BANCO")
-                fila = rec.get("referencia", pd.Series("", index=rec.index)).astype(str) \
-                    .str.extract(r"Fila\s+(\d+)")[0].fillna(rec["grupo"].astype(str))
+                ref = rec.get("referencia", pd.Series("", index=rec.index)).astype(str)
+                fila = ref.str.extract(r"Fila\s+(\d+)")[0] \
+                    .fillna("A" + ref.str.extract(r"Asiento\s+(\d+)")[0]) \
+                    .fillna(rec["grupo"].astype(str))
                 recuperados = pd.DataFrame({
                     "seccion": rec["seccion"], "fecha": pd.to_datetime(rec["fecha"], errors="coerce"),
                     "concepto": rec.get("categoria"), "importe_hoja": rec["importe"].abs(),
@@ -2063,6 +2066,19 @@ def correr_conciliacion_completa(archivo_mayor, archivo_extracto, archivo_concil
             fecha_sin_dato = ant["hasta"] if ant["hasta"] is not None else desde - timedelta(days=1)
             lin["fecha_orig"] = lin["fecha"]
             lin["fecha"] = lin["fecha"].fillna(fecha_sin_dato)
+            # Pendiente del banco de la anterior que el extracto trae antes del período (misma
+            # fecha e importe): ya entra en el cruce, no se arrastra (ver Galicia completa).
+            ext_previo = ext[ext["fecha"] < desde]
+            if len(ext_previo):
+                libres = ext_previo.assign(_imp=ext_previo["importe"].round(2)) \
+                    .groupby(["fecha", "_imp"]).size().to_dict()
+                repetidas = []
+                for i, r in lin[(lin["lado"] == "E") & lin["fecha_orig"].notna()].iterrows():
+                    k = (pd.Timestamp(r["fecha_orig"]).normalize(), round(float(r["importe"]), 2))
+                    if libres.get(k, 0) > 0:
+                        libres[k] -= 1
+                        repetidas.append(i)
+                lin = lin.drop(index=repetidas)
             # Una fecha posterior al período es un error de tipeo: esa línea es de arrastre.
             futura = lin["fecha_orig"].notna() & (lin["fecha_orig"] > hasta)
             fechadas = lin[lin["fecha_orig"].notna() & ((lin["fecha_orig"] < desde) | futura)]
