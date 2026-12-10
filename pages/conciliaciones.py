@@ -18,16 +18,24 @@ encabezado(
     "Conciliaciones / Bancos",
 )
 
-tab_galicia, tab_hipotecario, tab_bbva, tab_supervielle, tab_santander, tab_nacion, tab_mp = st.tabs(
-    ["Banco Galicia", "Banco Hipotecario", "Banco BBVA", "Banco Supervielle", "Banco Santander", "Banco Nación",
-     "Mercado Pago"]
+OPCIONES_BANCO = [
+    "Banco Galicia",
+    "Banco Hipotecario",
+    "Banco BBVA",
+    "Banco Supervielle",
+    "Banco Santander",
+    "Banco Nación",
+    "Mercado Pago",
+]
+banco_actual = st.selectbox(
+    "Banco", OPCIONES_BANCO, label_visibility="collapsed", key="conciliaciones_banco"
 )
 
 
 # ═══════════════════════════════════════════════
 # TAB GALICIA
 # ═══════════════════════════════════════════════
-with tab_galicia:
+if banco_actual == "Banco Galicia":
     st.markdown("<br>", unsafe_allow_html=True)
     modo_galicia = st.radio(
         "Tipo de conciliación",
@@ -279,7 +287,7 @@ with tab_galicia:
 # ═══════════════════════════════════════════════
 # TAB HIPOTECARIO
 # ═══════════════════════════════════════════════
-with tab_hipotecario:
+elif banco_actual == "Banco Hipotecario":
     st.markdown("<br>", unsafe_allow_html=True)
     modo_hipotecario = st.radio(
         "Tipo de conciliación",
@@ -494,7 +502,7 @@ with tab_hipotecario:
 # ═══════════════════════════════════════════════
 # TAB BBVA (conciliación completa: logica_bbva_completa.py, motor de Hipotecario)
 # ═══════════════════════════════════════════════
-with tab_bbva:
+elif banco_actual == "Banco BBVA":
     st.markdown("<br>", unsafe_allow_html=True)
     col1, col2 = st.columns(2)
     with col1:
@@ -621,7 +629,7 @@ with tab_bbva:
 # ═══════════════════════════════════════════════
 # TAB SUPERVIELLE (conciliación completa: logica_supervielle_completa.py, motor de Hipotecario)
 # ═══════════════════════════════════════════════
-with tab_supervielle:
+elif banco_actual == "Banco Supervielle":
     st.markdown("<br>", unsafe_allow_html=True)
     col1, col2 = st.columns(2)
     with col1:
@@ -748,7 +756,7 @@ with tab_supervielle:
 # ═══════════════════════════════════════════════
 # TAB SANTANDER (conciliación completa: logica_santander_completa.py, motor de Hipotecario)
 # ═══════════════════════════════════════════════
-with tab_santander:
+elif banco_actual == "Banco Santander":
     st.markdown("<br>", unsafe_allow_html=True)
     col1, col2 = st.columns(2)
     with col1:
@@ -875,7 +883,7 @@ with tab_santander:
 # ═══════════════════════════════════════════════
 # TAB NACIÓN (conciliación completa: logica_nacion_completa.py, motor de Hipotecario)
 # ═══════════════════════════════════════════════
-with tab_nacion:
+elif banco_actual == "Banco Nación":
     st.markdown("<br>", unsafe_allow_html=True)
     col1, col2 = st.columns(2)
     with col1:
@@ -1002,7 +1010,7 @@ with tab_nacion:
 # ═══════════════════════════════════════════════
 # TAB MERCADO PAGO
 # ═══════════════════════════════════════════════
-with tab_mp:
+elif banco_actual == "Mercado Pago":
     st.markdown("<br>", unsafe_allow_html=True)
 
     col12, col13, col14 = st.columns(3)
