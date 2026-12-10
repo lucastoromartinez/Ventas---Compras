@@ -337,8 +337,8 @@ def categorizar_mayor(df: pd.DataFrame) -> pd.DataFrame:
     # Supervielle: todo lo que se registra con el banco de tercero son gastos bancarios
     # (Ronda: 'FC CON NC 09-2026', sin serie, es el neto de la factura y la nota de crédito del mes)
     es_gb |= terc.str.contains("supervielle")
-    # Santander (Ronda): "SIRCREBB IIBB 03-26", en el mismo asiento que el GB del mes
-    es_gb |= terc.str.contains("santander") & com.str.contains("sircreb")
+    # Santander (Ronda) y Nación (ERSA 0483): "SIRCREBB IIBB 03-26", en el mismo asiento que el GB del mes
+    es_gb |= terc.str.contains("santander|nacion", regex=True) & com.str.contains("sircreb")
     df.loc[sin & es_gb, "conciliacion"] = "Gastos Bancarios"
     sin = df["conciliacion"] == "0"
     df.loc[sin & serie.str.contains("TP", na=False), "conciliacion"] = "Transf. entre cuentas"
@@ -537,6 +537,7 @@ REGLAS_MATCH = {
     14: "Mismo tercero/categoría con tolerancia",
     15: "Categoría del banco contra asientos sin categoría",
     16: "Suma exacta del mismo día",
+    17: "Movimiento del banco contra asientos de su categoría y sin categoría del mes",
     18: "Varios comprobantes contra un débito",
     19: "Todos los movimientos de un tercero en el día",
 }
@@ -727,6 +728,27 @@ class _ApareoFaltantes:
             if hallado:
                 self.cerrar(list(g.index) + hallado, tipo)
 
+    # 17: un movimiento del banco contra asientos del mismo mes de su categoría más asientos sin
+    # categoría (Nación 9651 ago-26: cuota 6.043.850,37 = "Pago Cuota 24/72" 3.194.444,44 +
+    # "Pago S/F" de intereses 2.849.405,93 sin categoría). Suma exacta, con al menos uno de la categoría.
+    def categoria_mas_sin_categoria(self, tipo):
+        for ie in self.pend((self.p["lado"] == "E") & self.no_masivas & (self.p["categoria"] != "0")).index:
+            if self.p.at[ie, "match_id"]:
+                continue
+            a = self.p.loc[ie]
+            if pd.isna(a["fecha"]):
+                continue
+            cand = self.pend((self.p["lado"] == "M") & self.p["categoria"].isin([a["categoria"], "0"]))
+            cand = cand[(cand["fecha"].dt.to_period("M") == a["fecha"].to_period("M"))
+                        & (np.sign(cand["importe"]) == np.sign(a["importe"]))
+                        & (cand["importe"].abs() <= abs(a["importe"]) + TOL_EXACTO)]
+            if not ((cand["categoria"] == a["categoria"]).any() and (cand["categoria"] == "0").any()):
+                continue
+            hallado = self._buscar_suma(cand, a["importe"], TOL_EXACTO, max_k=4)
+            if hallado and len(hallado) >= 2 and (self.p.loc[hallado, "categoria"] == a["categoria"]).any() \
+                    and (self.p.loc[hallado, "categoria"] == "0").any():
+                self.cerrar([ie] + hallado, tipo)
+
     # 16: un renglón contra la suma exacta del otro lado, mismo día
     def suma_mismo_dia(self, tipo):
         for lado_a, lado_b in (("M", "E"), ("E", "M")):
@@ -815,6 +837,7 @@ def cruzar_faltantes_adicionales(falta_extracto, falta_mayor, id_inicio):
     ap.residual_con_tolerancia(14)
     ap.categoria_vs_sin_categoria(15)
     ap.suma_mismo_dia(16)
+    ap.categoria_mas_sin_categoria(17)
     ap.comprobantes_vs_debito(18)
     ap.tercero_del_dia(19)
     return ap.resultado()
@@ -1304,6 +1327,11 @@ def leer_conciliacion_anterior(archivo, cuenta=None, saldo_ext_inicio=None, sald
         # Hoja de una sola cuenta sin número ("Cuenta": Santander Ronda): es esa
         if elegida is None and len(bloques) == 1 and not re.search(r"\d", next(iter(bloques))):
             cuenta, criterio = next(iter(bloques)), "única cuenta de la hoja"
+        # Bloque mal rotulado (Nación 19-04: la 0483 como "CTA 591-2"): el que coincide por saldo
+        elif elegida is None and (c := next((c for c, b in bloques.items()
+                                             if _cerca(b["saldo_extracto"], saldo_ext_inicio)
+                                             or _cerca(b["saldo_contable"], saldo_mayor_inicio)), None)):
+            cuenta, criterio = c, f"la cuenta {cuenta} no figura; saldo coincide con el bloque {c}"
         elif elegida is None:
             raise ValueError(f"La cuenta {cuenta} no está en la conciliación anterior. Cuentas: {list(bloques)}")
         else:
@@ -1346,6 +1374,20 @@ def leer_conciliacion_anterior(archivo, cuenta=None, saldo_ext_inicio=None, sald
         signo = lin["seccion"].map({"ING_MAYOR": 1, "SAL_MAYOR": -1, "CRED_BANCO": 1, "DEB_BANCO": -1})
         lin["lado"] = lin["seccion"].map({"ING_MAYOR": "M", "SAL_MAYOR": "M", "CRED_BANCO": "E", "DEB_BANCO": "E"})
         lin["importe"] = signo * lin["importe_hoja"]
+        # Fecha con día y mes invertidos (Nación 9651 abr-26: '2026-08-04' por el 08/04): si cae
+        # después del período de la CC y al invertirla cae dentro, se invierte
+        if ext_desde is not None and ext_hasta is not None and pd.notna(ext_desde) and pd.notna(ext_hasta):
+            f = pd.to_datetime(lin["fecha"], errors="coerce")
+
+            def _invertir(d):
+                try:
+                    return d.replace(month=d.day, day=d.month)
+                except (ValueError, AttributeError):
+                    return pd.NaT
+            post = f.notna() & (f > ext_hasta)
+            inv = f[post].map(_invertir)
+            ok = inv.notna() & (inv >= ext_desde) & (inv <= ext_hasta)
+            lin.loc[ok[ok].index, "fecha"] = inv[ok]
     if len(con_saldo) > 1 and duenio_cruce is not None and duenio_cruce != cuenta:
         snap, saldo_ant = None, None
     if foto is None and snap is not None and saldo_ant is not None and ext_desde is not None:
@@ -2424,7 +2466,11 @@ def correr_conciliacion_completa(archivo_mayor, archivo_extracto, archivo_concil
                                                          pd.to_numeric(pm["Apunte"], errors="coerce"))], "_rid"])
         hasta_ant = ant.get("hasta")
         rid_e = set(pe.loc[pe["fecha"] <= hasta_ant, "_rid"]) if hasta_ant is not None else set()
-        cand = (p["origen"] == "Período") & ~p["categoria"].isin(list(CATEGORIAS_AGRUPADAS)) & (
+        # GB y préstamo se agrupan por mes, salvo los de un mes anterior al período por comentario
+        # ("GB 03-26" del 01/04, que la CC del 19-04 ya cruzó contra los gastos de marzo: Nación 9651)
+        mes_r = pd.to_datetime("01-" + p["mes_ref"].astype(str), format="%d-%m-%y", errors="coerce")
+        de_antes = (p["lado"] == "M") & mes_r.notna() & (mes_r < pd.Timestamp(desde).replace(day=1))
+        cand = (p["origen"] == "Período") & (~p["categoria"].isin(list(CATEGORIAS_AGRUPADAS)) | de_antes) & (
             ((p["lado"] == "M") & p["rid"].isin(rid_m)) | ((p["lado"] == "E") & p["rid"].isin(rid_e)))
         no_listado = [round(abs(v), 2) not in imp_ant[l] for v, l in zip(p["importe"], p["lado"])]
         cand = cand & np.array(no_listado, dtype=bool)

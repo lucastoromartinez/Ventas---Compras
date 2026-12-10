@@ -7,6 +7,7 @@ from logica_hipotecario_completa import correr_conciliacion_hipotecario as corre
 from logica_bbva_completa import correr_conciliacion_bbva
 from logica_supervielle_completa import correr_conciliacion_supervielle
 from logica_santander_completa import correr_conciliacion_santander
+from logica_nacion_completa import correr_conciliacion_nacion
 from logica_mercadopago import correr_conciliacion_mercadopago
 
 aplicar_estilos()
@@ -17,8 +18,9 @@ encabezado(
     "Conciliaciones / Bancos",
 )
 
-tab_galicia, tab_hipotecario, tab_bbva, tab_supervielle, tab_santander, tab_mp = st.tabs(
-    ["Banco Galicia", "Banco Hipotecario", "Banco BBVA", "Banco Supervielle", "Banco Santander", "Mercado Pago"]
+tab_galicia, tab_hipotecario, tab_bbva, tab_supervielle, tab_santander, tab_nacion, tab_mp = st.tabs(
+    ["Banco Galicia", "Banco Hipotecario", "Banco BBVA", "Banco Supervielle", "Banco Santander", "Banco Nación",
+     "Mercado Pago"]
 )
 
 
@@ -867,6 +869,133 @@ with tab_santander:
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 use_container_width=True,
                 key="dl_santander_pendientes",
+            )
+
+
+# ═══════════════════════════════════════════════
+# TAB NACIÓN (conciliación completa: logica_nacion_completa.py, motor de Hipotecario)
+# ═══════════════════════════════════════════════
+with tab_nacion:
+    st.markdown("<br>", unsafe_allow_html=True)
+    col1, col2 = st.columns(2)
+    with col1:
+        st.markdown('<div class="upload-label">Mayor</div>', unsafe_allow_html=True)
+        archivo_mayor_nacion = st.file_uploader("mayor_nacion", type=["xlsx","xls"],
+                                              label_visibility="collapsed", key="mayor_nacion")
+    with col2:
+        st.markdown('<div class="upload-label">Extracto Nación</div>', unsafe_allow_html=True)
+        archivo_extracto_nacion = st.file_uploader("extracto_nacion", type=["xlsx","xls"],
+                                                 label_visibility="collapsed", key="extracto_nacion")
+
+    st.caption("Cada cuenta se concilia por separado, con su mayor y su extracto. El extracto de "
+               "BNA + Empresas no trae la cuenta: sale del nombre del archivo (\"... CTA 0483.xlsx\"). Conviene exportar el "
+               "Mayor desde el mes de la conciliación anterior para detectar asientos cargados con fecha ya conciliada.")
+
+    col3, col4 = st.columns(2)
+    with col3:
+        st.markdown('<div class="upload-label optional">Conciliación anterior</div>', unsafe_allow_html=True)
+        archivo_cc_ant_nacion = st.file_uploader("cc_ant_nacion", type=["xlsx", "xls"],
+                                               label_visibility="collapsed", key="cc_ant_nacion")
+    with col4:
+        st.markdown('<div class="upload-label optional">Analista</div>', unsafe_allow_html=True)
+        analista_nacion = st.text_input("analista_nacion", label_visibility="collapsed", key="analista_nacion")
+
+    st.markdown("<hr class='divider'>", unsafe_allow_html=True)
+
+    todo_ok_nacion = all([archivo_mayor_nacion, archivo_extracto_nacion])
+    if not todo_ok_nacion:
+        st.info("Cargá el Mayor y el Extracto para habilitar la conciliación.")
+    elif archivo_cc_ant_nacion is None:
+        st.info("Sin conciliación anterior no se controlan pendientes ni asientos retroactivos.")
+
+    boton_nacion = st.button("Conciliar Nación", disabled=not todo_ok_nacion,
+                           use_container_width=True, key="btn_nacion")
+
+    if boton_nacion and todo_ok_nacion:
+        with st.spinner("Procesando conciliación Nación..."):
+            try:
+                buf_nacion, stats_nacion = correr_conciliacion_nacion(
+                    archivo_mayor=archivo_mayor_nacion,
+                    archivo_extracto=archivo_extracto_nacion,
+                    archivo_conciliacion_anterior=archivo_cc_ant_nacion,
+                    analista=analista_nacion or "",
+                )
+                st.session_state["resultado_nacion"] = {"buf": buf_nacion, "stats": stats_nacion}
+            except Exception as e:
+                st.error(f"Error al procesar la conciliación Nación: {e}")
+
+    if "resultado_nacion" in st.session_state:
+        r = st.session_state["resultado_nacion"]
+        s = r["stats"]
+
+        def _fmt(v):
+            if v is None:
+                return "-"
+            return f"{v:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+        st.markdown("<hr class='divider'>", unsafe_allow_html=True)
+        if s.get("cuenta"):
+            st.info(f"Cuenta: {s['cuenta']}" + (f" — modo respecto de la conciliación anterior: {s['modo']}"
+                                                if s.get("modo") else ""))
+        for clave in ("aviso_cuenta", "aviso_mayor", "aviso_posterior", "aviso_extracto"):
+            if s.get(clave):
+                st.warning(s[clave])
+
+        dif = s.get("diferencia") or 0
+        clase_dif = "error" if abs(dif) >= 1 else "metric-card"
+
+        st.markdown(f"""
+        <div class="metric-row">
+            <div class="metric-card">
+                <div class="metric-value">{_fmt(s.get('saldo_mayor_final'))}</div>
+                <div class="metric-label">Saldo contable</div>
+            </div>
+            <div class="metric-card">
+                <div class="metric-value">{_fmt(s.get('saldo_ext_final'))}</div>
+                <div class="metric-label">Saldo extracto</div>
+            </div>
+            <div class="metric-card {clase_dif}">
+                <div class="metric-value">{_fmt(s.get('diferencia'))}</div>
+                <div class="metric-label">Diferencia</div>
+            </div>
+            <div class="metric-card">
+                <div class="metric-value">{s.get('lineas_cc', 0)}</div>
+                <div class="metric-label">Líneas CC</div>
+            </div>
+        </div>
+        """, unsafe_allow_html=True)
+
+        with st.expander("Detalle de la diferencia y pendientes anteriores"):
+            st.markdown(
+                f"- Diferencia heredada de la CC anterior: **{_fmt(s.get('dif_heredada'))}**\n"
+                f"- Centavos del cruce: **{_fmt(s.get('dif_cruce'))}**\n"
+                f"- Centavos de apareos: **{_fmt(s.get('dif_redondeo_apareo'))}**\n"
+                f"- Retroactivos identificados: **{_fmt(s.get('retro_identificado'))}**\n"
+                f"- Retroactivos sin identificar: **{_fmt(s.get('retro_no_identificado'))}**\n"
+                f"- Pendientes anteriores registrados: **{s.get('pendientes_anteriores_registrados', 0)}**\n"
+                f"- Pendientes anteriores vigentes: **{s.get('pendientes_anteriores_vigentes', 0)}**"
+            )
+
+        sufijo = ("_" + s["cuenta"].replace("Cta ", "").replace(" ", "")) if s.get("cuenta") else ""
+        st.markdown("<br>", unsafe_allow_html=True)
+        st.download_button(
+            label="Descargar conciliación Nación",
+            icon=":material/download:",
+            data=r["buf"],
+            file_name=f"conciliacion_nacion{sufijo}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            use_container_width=True,
+            key="dl_nacion",
+        )
+        if s.get("pendientes_xlsx"):
+            st.download_button(
+                label="Descargar pendientes por persona",
+                icon=":material/download:",
+                data=s["pendientes_xlsx"],
+                file_name=f"pendientes_nacion{sufijo}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                use_container_width=True,
+                key="dl_nacion_pendientes",
             )
 
 
