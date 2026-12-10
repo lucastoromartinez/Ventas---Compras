@@ -42,6 +42,7 @@ Entrada para la app:
 
 import re
 import itertools
+import contextvars
 from io import BytesIO
 from datetime import date, timedelta
 
@@ -77,6 +78,10 @@ CATEGORIAS_ACRED = ["Acred. Debin", "Acred. Fiserv", "Acred. Cabal", "Acred. Pri
 CATEGORIAS_MASIVAS = ["Gastos Bancarios"] + CATEGORIAS_ACRED
 # Categorías que se cruzan por mes de referencia (el mes del comentario del asiento)
 CATEGORIAS_POR_MES = ["Gastos Bancarios", "Prestamo"]
+# Solo Santander (lo activa logica_santander_completa durante su corrida): en el mayor, un
+# "Debito FISERV" que sale del banco es el cobro de POSNET por las terminales, no una
+# acreditación de cupones; va como pago. Por contexto para no cambiar Hipotecario ni BBVA.
+FISERV_DEBITO_ES_PAGO = contextvars.ContextVar("fiserv_debito_es_pago", default=False)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -311,9 +316,11 @@ def categorizar_mayor(df: pd.DataFrame) -> pd.DataFrame:
         (com.str.contains("cabal"), "Acred. Cabal"),
         (com.str.contains("prisma|payway", regex=True), "Acred. Prisma"),
         (com.str.contains("debin"), "Acred. Debin"),
-        (com_raw.str.contains(r"\bTC\b|first\s*data|fiserv", case=False, regex=True)
-         | com.str.contains(r"acre+d\w*tc", regex=True), "Acred. Fiserv"),
-        (com.str.contains("prestamo|pagocuota", regex=True), "Prestamo"),
+        ((com_raw.str.contains(r"\bTC\b|first\s*data|fiserv", case=False, regex=True)
+          | com.str.contains(r"acre+d\w*tc", regex=True))
+         & ~(FISERV_DEBITO_ES_PAGO.get() & com.str.startswith("debito")), "Acred. Fiserv"),
+        # "Pago Cuiota 47/48" (Santander ERSA may-26): con una letra de más en "cuota"
+        (com.str.contains(r"prestamo|pagocu\w?ota", regex=True), "Prestamo"),
         # "Deb/Cred 06-26" (BBVA): impuesto a los débitos y créditos del mes
         (com_raw.str.contains(r"\bGB\b|gastos?\s+bancarios?|\bdeb\s*/\s*cred\b", case=False, regex=True), "Gastos Bancarios"),
         (com.str.contains("cobron/f|cobronf|devolucioncobro", regex=True), "Cobranzas"),
@@ -330,6 +337,8 @@ def categorizar_mayor(df: pd.DataFrame) -> pd.DataFrame:
     # Supervielle: todo lo que se registra con el banco de tercero son gastos bancarios
     # (Ronda: 'FC CON NC 09-2026', sin serie, es el neto de la factura y la nota de crédito del mes)
     es_gb |= terc.str.contains("supervielle")
+    # Santander (Ronda): "SIRCREBB IIBB 03-26", en el mismo asiento que el GB del mes
+    es_gb |= terc.str.contains("santander") & com.str.contains("sircreb")
     df.loc[sin & es_gb, "conciliacion"] = "Gastos Bancarios"
     sin = df["conciliacion"] == "0"
     df.loc[sin & serie.str.contains("TP", na=False), "conciliacion"] = "Transf. entre cuentas"
@@ -387,15 +396,21 @@ def cruzar_mayor_extracto(mayor, extracto):
     return mayor.loc[im].reset_index(drop=True), extracto.loc[ie].reset_index(drop=True), fe, fm
 
 
-def cruzar_con_tolerancia(mayor, extracto, tolerancia_importe=0.5, tolerancia_dias=3, gb_mes_estricto=False):
-    """Cruce 1: importe ± 0,50 y fecha ± 3 días, sobre lo que dejó el cruce 0."""
+def cruzar_con_tolerancia(mayor, extracto, tolerancia_importe=0.5, tolerancia_dias=3, gb_mes_estricto=False,
+                          tolerancia_proveedores=None):
+    """Cruce 1: importe ± 0,50 y fecha ± 3 días, sobre lo que dejó el cruce 0.
+    tolerancia_proveedores (Santander): tolerancia de importe para los pagos a proveedores del
+    banco, que el banco redondea a pesos (Quilmes: 14.015.504,70 en el mayor, 14.015.504 en el banco)."""
     mayor, extracto = mayor.reset_index(drop=True), extracto.reset_index(drop=True)
     usado_m, usado_e, im, ie = set(), set(), [], []
     delta = timedelta(days=tolerancia_dias)
+    tol = pd.Series(tolerancia_importe, index=extracto.index)
+    if tolerancia_proveedores is not None and "conciliacion" in extracto:
+        tol = tol.where(extracto["conciliacion"] != "Proveedores", tolerancia_proveedores)
     for i, r in mayor.iterrows():
         c = extracto[(~extracto.index.isin(usado_e))
                      & ((extracto["fecha"] - r["Fecha"]).abs() <= delta)
-                     & ((extracto["importe"] - r["Importe"]).abs() <= tolerancia_importe)]
+                     & ((extracto["importe"] - r["Importe"]).abs() <= tol)]
         # Solo Supervielle (gb_mes_estricto): gastos bancarios y préstamo con mes en el comentario
         # ('Pago GB 07-2026' fechado el 01/08) solo contra movimientos del banco de ese mes (Ronda
         # ago-26: no aparearlo con la percepción del 03/08 por el mismo importe)
@@ -872,7 +887,7 @@ def _safe_concat(dfs):
     return pd.concat(dfs, ignore_index=True) if dfs else pd.DataFrame()
 
 
-def ejecutar_cruces(df_mayor_dep, df_extracto_dep, senas=False, gb_mes_estricto=False):
+def ejecutar_cruces(df_mayor_dep, df_extracto_dep, senas=False, gb_mes_estricto=False, tolerancia_proveedores=None):
     """Corre todos los cruces y devuelve los DataFrames."""
     ext_cat = categorizar_extracto(df_extracto_dep, senas)
     may_cat = categorizar_mayor(df_mayor_dep)
@@ -896,7 +911,8 @@ def ejecutar_cruces(df_mayor_dep, df_extracto_dep, senas=False, gb_mes_estricto=
         ext_para_acred = ext_cat[~ext_cat["_rid"].isin(me0["_rid"])]
     else:
         mm0, me0, fe0, fm0 = cruzar_mayor_extracto(may_sin_acred, ext_sin_acred)
-    mm1, me1, fe1, fm1 = cruzar_con_tolerancia(fe0, fm0, gb_mes_estricto=gb_mes_estricto)
+    mm1, me1, fe1, fm1 = cruzar_con_tolerancia(fe0, fm0, gb_mes_estricto=gb_mes_estricto,
+                                                tolerancia_proveedores=tolerancia_proveedores)
     mm2, me2, fe2, fm2 = cruzar_por_categoria(fe1, fm1)
     mm3, me3, fe3, fm3 = cruzar_proveedores(fe2, fm2)
     mm4, me4, fe4, fm4 = cruzar_tp(fe3, fm3)
@@ -1095,9 +1111,10 @@ def _a_bytes(archivo):
 # 1. CRUCE CON IDS
 # ─────────────────────────────────────────────────────────────────────────────
 
-def _correr_cruce_con_ids(df_mayor_dep, df_extracto_dep, senas=False, gb_mes_estricto=False):
+def _correr_cruce_con_ids(df_mayor_dep, df_extracto_dep, senas=False, gb_mes_estricto=False,
+                          tolerancia_proveedores=None):
     """Corre el cruce (match 0 a 19) y separa, por _rid, qué quedó conciliado y qué no."""
-    r = ejecutar_cruces(df_mayor_dep, df_extracto_dep, senas, gb_mes_estricto)
+    r = ejecutar_cruces(df_mayor_dep, df_extracto_dep, senas, gb_mes_estricto, tolerancia_proveedores)
     fe, fm = r["falta_extracto"], r["falta_mayor"]   # fe = renglones del MAYOR; fm = del EXTRACTO
     rid_m_pend = set(fe["_rid"].dropna().astype(str)) - {""}
     rid_fm = fm["_rid"].fillna("").astype(str)
@@ -1284,9 +1301,13 @@ def leer_conciliacion_anterior(archivo, cuenta=None, saldo_ext_inicio=None, sald
         num = re.sub(r"[^0-9]", "", str(cuenta))
         elegida = next((c for c in bloques if num and num in re.sub(r"[^0-9]", "", c)), None) or \
             next((c for c in bloques if _norm(c) == _norm(cuenta)), None)
-        if elegida is None:
+        # Hoja de una sola cuenta sin número ("Cuenta": Santander Ronda): es esa
+        if elegida is None and len(bloques) == 1 and not re.search(r"\d", next(iter(bloques))):
+            cuenta, criterio = next(iter(bloques)), "única cuenta de la hoja"
+        elif elegida is None:
             raise ValueError(f"La cuenta {cuenta} no está en la conciliación anterior. Cuentas: {list(bloques)}")
-        cuenta, criterio = elegida, "indicada"
+        else:
+            cuenta, criterio = elegida, "indicada"
     elif len(bloques) == 1:
         cuenta, criterio = next(iter(bloques)), "única cuenta de la hoja"
     elif (c := next((c for c, b in bloques.items() if _cerca(b["saldo_extracto"], saldo_ext_inicio)), None)):
@@ -1390,6 +1411,35 @@ def leer_conciliacion_anterior(archivo, cuenta=None, saldo_ext_inicio=None, sald
     }
 
 
+def _grupos_hoja_extracto(xls):
+    """Totales por categoría y mes de la hoja EXTRACTO de una CC manual (Fecha, Concepto o
+    Descripción, Importe). Solo con una hoja de extracto: con varias no se sabe de qué cuenta es."""
+    hojas = [s for s in xls.sheet_names if _norm(s).startswith("extracto")]
+    if len(hojas) != 1:
+        return None
+    h = pd.read_excel(xls, sheet_name=hojas[0], header=None)
+    for r in range(min(15, len(h))):
+        cab = [_norm(str(v)) for v in h.iloc[r]]
+        c_imp = next((j for j, c in enumerate(cab) if c.startswith("importe")), None)
+        c_desc = next((j for j, c in enumerate(cab) if c.startswith("concepto") or c.startswith("descripcion")), None)
+        if "fecha" not in cab or c_imp is None or c_desc is None:
+            continue
+        d = h.iloc[r + 1:]
+        ext = pd.DataFrame({"fecha": pd.to_datetime(d.iloc[:, cab.index("fecha")], errors="coerce"),
+                            "descripcion": d.iloc[:, c_desc].astype(str),
+                            "importe": pd.to_numeric(d.iloc[:, c_imp], errors="coerce")}).dropna()
+        if ext.empty:
+            return None
+        ext = categorizar_extracto(ext)
+        ext = ext[ext["conciliacion"] != "0"]
+        g = ext.groupby(["conciliacion", "mes_ref"]).agg(fecha=("fecha", "max"), importe=("importe", "sum")).reset_index()
+        g["importe"] = g["importe"].round(2)
+        g["cat"] = np.where(g["conciliacion"] == "Gastos Bancarios", "GB", g["conciliacion"]) + " " + g["mes_ref"]
+        g["desc"], g["obs"] = g["cat"], ""
+        return g[["fecha", "importe", "cat", "desc", "obs"]]
+    return None
+
+
 def _completar_lineas_sin_dato(lin, xls):
     """Líneas de la CC anterior sin fecha o sin concepto: se completan con el pendiente de
     esa misma conciliación que tiene ese importe, si es único."""
@@ -1441,11 +1491,14 @@ def _completar_lineas_sin_dato(lin, xls):
         if partes:
             fuentes["E"] = pd.concat(partes, ignore_index=True).dropna(subset=["fecha"]) \
                 .drop_duplicates(["fecha", "importe", "desc"])
+    grupos = _grupos_hoja_extracto(xls) if any(lin.loc[falta, "lado"] == "E") else None
     for i in lin.index[falta]:
         f = fuentes.get(lin.at[i, "lado"])
-        if f is None:
-            continue
-        c = f[(f["importe"] - round(float(lin.at[i, "importe"]), 2)).abs() <= 0.01]
+        c = f[(f["importe"] - round(float(lin.at[i, "importe"]), 2)).abs() <= 0.01] if f is not None else []
+        if len(c) != 1 and lin.at[i, "lado"] == "E" and grupos is not None and len(grupos):
+            # Total de una categoría del mes (Santander 9dD jul-26: 88.155,78 sin fecha ni
+            # concepto = los 5 gastos del 30/07 de la hoja EXTRACTO): "GB 07-26"
+            c = grupos[(grupos["importe"] - round(float(lin.at[i, "importe"]), 2)).abs() <= 0.01]
         if len(c) != 1:
             continue
         c = c.iloc[0]
@@ -1963,7 +2016,8 @@ def _razon_social_anterior(contenido):
 def correr_conciliacion_completa(archivo_mayor, archivo_extracto, archivo_conciliacion_anterior=None,
                                  analista="", razon_social=None, banco=BANCO, cuenta=None,
                                  archivos_conciliaciones_previas=None, normalizar_extracto=None,
-                                 senas=None, etiquetas=None, persona_de=None, gb_mes_estricto=False):
+                                 senas=None, etiquetas=None, persona_de=None, gb_mes_estricto=False,
+                                 tolerancia_proveedores=None):
     """Motor común de la conciliación completa (Hipotecario y BBVA).
     Parámetros para otros bancos (los usa logica_bbva_completa):
       normalizar_extracto: función DataFrame crudo -> extracto normalizado (mismas columnas
@@ -1975,7 +2029,9 @@ def correr_conciliacion_completa(archivo_mayor, archivo_extracto, archivo_concil
       persona_de: función categoría -> persona del libro de pendientes.
       gb_mes_estricto: (Supervielle) los GB y préstamos con mes en el comentario se cruzan con
         tolerancia solo contra el banco de ese mes, y los del período de un mes anterior se
-        netean contra el pendiente anterior de ese mes. False: como siempre (Hipotecario, BBVA)."""
+        netean contra el pendiente anterior de ese mes. False: como siempre (Hipotecario, BBVA).
+      tolerancia_proveedores: (Santander) tolerancia de importe del cruce 1 para los pagos a
+        proveedores del banco. None: 0,50 como el resto."""
     # ── Carga ────────────────────────────────────────────────────────────────
     b_mayor, b_ext = _a_bytes(archivo_mayor), _a_bytes(archivo_extracto)
     raw_m = load_excel_file(BytesIO(b_mayor))
@@ -2043,7 +2099,8 @@ def correr_conciliacion_completa(archivo_mayor, archivo_extracto, archivo_concil
     if not senas and categorizar_mayor(movs)["conciliacion"].eq(COBRANZAS_SENAS).any():
         aviso_senas = ("El mayor tiene asientos 'Acreditación Señas' pero la sociedad no está marcada para "
                        "conciliar Cobranzas/Señas por total (SOCIEDADES_COBRANZAS_SENAS). Indicar la razón social.")
-    may, ext_c, bytes_cruce, dif_cruce_df, stats_cruce = _correr_cruce_con_ids(actuales.reset_index(drop=True), ext, senas, gb_mes_estricto)
+    may, ext_c, bytes_cruce, dif_cruce_df, stats_cruce = _correr_cruce_con_ids(actuales.reset_index(drop=True), ext, senas, gb_mes_estricto,
+                                                                     tolerancia_proveedores)
     dif_cruce = (may.loc[~may["pendiente"], "Importe"].sum() - ext_c.loc[~ext_c["pendiente"], "importe"].sum()
                  + pd.to_numeric(dif_cruce_df["importe"], errors="coerce").sum())
 
@@ -2438,7 +2495,16 @@ def correr_conciliacion_completa(archivo_mayor, archivo_extracto, archivo_concil
                              "Cambio de saldo inicial explicado por pendientes anteriores registrados/anulados")
     # R3. Pendientes de mayor anteriores que impactaron en el banco este período
     ap.uno_a_uno(ant_m, es_E & per, TOL_CRUCE, "Pendiente anterior impactó en banco")
-    ap.combinacion(ant_m, es_E & per, TOL_CRUCE, "Pendiente anterior impactó en banco (suma)", vinculo="categoria")
+    # Solo gb_mes_estricto (Supervielle, Santander): los gastos bancarios son muchos importes chicos y
+    # con 0,50 de tolerancia aparece una suma por casualidad (Santander ERSA 618-5 sep-26: GB 07-26
+    # 1.478,54 contra 4 gastos de septiembre por 1.478,88); para ellos, suma exacta.
+    if gb_mes_estricto:
+        ap.combinacion(ant_m & por_mes, es_E & per, TOL_CENTAVOS, "Pendiente anterior impactó en banco (suma)",
+                       vinculo="categoria")
+        ap.combinacion(ant_m & ~por_mes, es_E & per, TOL_CRUCE, "Pendiente anterior impactó en banco (suma)",
+                       vinculo="categoria")
+    else:
+        ap.combinacion(ant_m, es_E & per, TOL_CRUCE, "Pendiente anterior impactó en banco (suma)", vinculo="categoria")
     # R3.b Pendientes anteriores contra un asiento (para atrás o del período) o un movimiento del
     #      banco del período por casi el mismo importe (diferencia menor al 0,1%, mismo día ± 3):
     #      se cruzan y la diferencia queda en una línea aparte.

@@ -6,6 +6,7 @@ from logica_hipotecario import correr_conciliacion_hipotecario
 from logica_hipotecario_completa import correr_conciliacion_hipotecario as correr_conciliacion_hipotecario_completa
 from logica_bbva_completa import correr_conciliacion_bbva
 from logica_supervielle_completa import correr_conciliacion_supervielle
+from logica_santander_completa import correr_conciliacion_santander
 from logica_mercadopago import correr_conciliacion_mercadopago
 
 aplicar_estilos()
@@ -16,8 +17,8 @@ encabezado(
     "Conciliaciones / Bancos",
 )
 
-tab_galicia, tab_hipotecario, tab_bbva, tab_supervielle, tab_mp = st.tabs(
-    ["Banco Galicia", "Banco Hipotecario", "Banco BBVA", "Banco Supervielle", "Mercado Pago"]
+tab_galicia, tab_hipotecario, tab_bbva, tab_supervielle, tab_santander, tab_mp = st.tabs(
+    ["Banco Galicia", "Banco Hipotecario", "Banco BBVA", "Banco Supervielle", "Banco Santander", "Mercado Pago"]
 )
 
 
@@ -739,6 +740,133 @@ with tab_supervielle:
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 use_container_width=True,
                 key="dl_supervielle_pendientes",
+            )
+
+
+# ═══════════════════════════════════════════════
+# TAB SANTANDER (conciliación completa: logica_santander_completa.py, motor de Hipotecario)
+# ═══════════════════════════════════════════════
+with tab_santander:
+    st.markdown("<br>", unsafe_allow_html=True)
+    col1, col2 = st.columns(2)
+    with col1:
+        st.markdown('<div class="upload-label">Mayor</div>', unsafe_allow_html=True)
+        archivo_mayor_santander = st.file_uploader("mayor_santander", type=["xlsx","xls"],
+                                              label_visibility="collapsed", key="mayor_santander")
+    with col2:
+        st.markdown('<div class="upload-label">Extracto Santander</div>', unsafe_allow_html=True)
+        archivo_extracto_santander = st.file_uploader("extracto_santander", type=["xlsx","xls"],
+                                                 label_visibility="collapsed", key="extracto_santander")
+
+    st.caption("Cada cuenta se concilia por separado, con su mayor y su extracto: la cuenta sale del "
+               "encabezado del extracto (\"Cuenta Corriente en Pesos Nro. 432-000469/9\"). Conviene exportar el "
+               "Mayor desde el mes de la conciliación anterior para detectar asientos cargados con fecha ya conciliada.")
+
+    col3, col4 = st.columns(2)
+    with col3:
+        st.markdown('<div class="upload-label optional">Conciliación anterior</div>', unsafe_allow_html=True)
+        archivo_cc_ant_santander = st.file_uploader("cc_ant_santander", type=["xlsx", "xls"],
+                                               label_visibility="collapsed", key="cc_ant_santander")
+    with col4:
+        st.markdown('<div class="upload-label optional">Analista</div>', unsafe_allow_html=True)
+        analista_santander = st.text_input("analista_santander", label_visibility="collapsed", key="analista_santander")
+
+    st.markdown("<hr class='divider'>", unsafe_allow_html=True)
+
+    todo_ok_santander = all([archivo_mayor_santander, archivo_extracto_santander])
+    if not todo_ok_santander:
+        st.info("Cargá el Mayor y el Extracto para habilitar la conciliación.")
+    elif archivo_cc_ant_santander is None:
+        st.info("Sin conciliación anterior no se controlan pendientes ni asientos retroactivos.")
+
+    boton_santander = st.button("Conciliar Santander", disabled=not todo_ok_santander,
+                           use_container_width=True, key="btn_santander")
+
+    if boton_santander and todo_ok_santander:
+        with st.spinner("Procesando conciliación Santander..."):
+            try:
+                buf_santander, stats_santander = correr_conciliacion_santander(
+                    archivo_mayor=archivo_mayor_santander,
+                    archivo_extracto=archivo_extracto_santander,
+                    archivo_conciliacion_anterior=archivo_cc_ant_santander,
+                    analista=analista_santander or "",
+                )
+                st.session_state["resultado_santander"] = {"buf": buf_santander, "stats": stats_santander}
+            except Exception as e:
+                st.error(f"Error al procesar la conciliación Santander: {e}")
+
+    if "resultado_santander" in st.session_state:
+        r = st.session_state["resultado_santander"]
+        s = r["stats"]
+
+        def _fmt(v):
+            if v is None:
+                return "-"
+            return f"{v:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+        st.markdown("<hr class='divider'>", unsafe_allow_html=True)
+        if s.get("cuenta"):
+            st.info(f"Cuenta: {s['cuenta']}" + (f" — modo respecto de la conciliación anterior: {s['modo']}"
+                                                if s.get("modo") else ""))
+        for clave in ("aviso_cuenta", "aviso_mayor", "aviso_posterior", "aviso_extracto"):
+            if s.get(clave):
+                st.warning(s[clave])
+
+        dif = s.get("diferencia") or 0
+        clase_dif = "error" if abs(dif) >= 1 else "metric-card"
+
+        st.markdown(f"""
+        <div class="metric-row">
+            <div class="metric-card">
+                <div class="metric-value">{_fmt(s.get('saldo_mayor_final'))}</div>
+                <div class="metric-label">Saldo contable</div>
+            </div>
+            <div class="metric-card">
+                <div class="metric-value">{_fmt(s.get('saldo_ext_final'))}</div>
+                <div class="metric-label">Saldo extracto</div>
+            </div>
+            <div class="metric-card {clase_dif}">
+                <div class="metric-value">{_fmt(s.get('diferencia'))}</div>
+                <div class="metric-label">Diferencia</div>
+            </div>
+            <div class="metric-card">
+                <div class="metric-value">{s.get('lineas_cc', 0)}</div>
+                <div class="metric-label">Líneas CC</div>
+            </div>
+        </div>
+        """, unsafe_allow_html=True)
+
+        with st.expander("Detalle de la diferencia y pendientes anteriores"):
+            st.markdown(
+                f"- Diferencia heredada de la CC anterior: **{_fmt(s.get('dif_heredada'))}**\n"
+                f"- Centavos del cruce: **{_fmt(s.get('dif_cruce'))}**\n"
+                f"- Centavos de apareos: **{_fmt(s.get('dif_redondeo_apareo'))}**\n"
+                f"- Retroactivos identificados: **{_fmt(s.get('retro_identificado'))}**\n"
+                f"- Retroactivos sin identificar: **{_fmt(s.get('retro_no_identificado'))}**\n"
+                f"- Pendientes anteriores registrados: **{s.get('pendientes_anteriores_registrados', 0)}**\n"
+                f"- Pendientes anteriores vigentes: **{s.get('pendientes_anteriores_vigentes', 0)}**"
+            )
+
+        sufijo = ("_" + s["cuenta"].replace("Cta ", "").replace(" ", "")) if s.get("cuenta") else ""
+        st.markdown("<br>", unsafe_allow_html=True)
+        st.download_button(
+            label="Descargar conciliación Santander",
+            icon=":material/download:",
+            data=r["buf"],
+            file_name=f"conciliacion_santander{sufijo}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            use_container_width=True,
+            key="dl_santander",
+        )
+        if s.get("pendientes_xlsx"):
+            st.download_button(
+                label="Descargar pendientes por persona",
+                icon=":material/download:",
+                data=s["pendientes_xlsx"],
+                file_name=f"pendientes_santander{sufijo}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                use_container_width=True,
+                key="dl_santander_pendientes",
             )
 
 
