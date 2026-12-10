@@ -5,6 +5,7 @@ from logica_galicia_completa import correr_conciliacion_galicia as correr_concil
 from logica_hipotecario import correr_conciliacion_hipotecario
 from logica_hipotecario_completa import correr_conciliacion_hipotecario as correr_conciliacion_hipotecario_completa
 from logica_bbva_completa import correr_conciliacion_bbva
+from logica_supervielle_completa import correr_conciliacion_supervielle
 from logica_mercadopago import correr_conciliacion_mercadopago
 
 aplicar_estilos()
@@ -15,8 +16,8 @@ encabezado(
     "Conciliaciones / Bancos",
 )
 
-tab_galicia, tab_hipotecario, tab_bbva, tab_mp = st.tabs(
-    ["Banco Galicia", "Banco Hipotecario", "Banco BBVA", "Mercado Pago"]
+tab_galicia, tab_hipotecario, tab_bbva, tab_supervielle, tab_mp = st.tabs(
+    ["Banco Galicia", "Banco Hipotecario", "Banco BBVA", "Banco Supervielle", "Mercado Pago"]
 )
 
 
@@ -509,7 +510,7 @@ with tab_bbva:
     col3, col4 = st.columns(2)
     with col3:
         st.markdown('<div class="upload-label optional">Conciliación anterior</div>', unsafe_allow_html=True)
-        archivo_cc_ant_bbva = st.file_uploader("cc_ant_bbva", type=["xlsx"],
+        archivo_cc_ant_bbva = st.file_uploader("cc_ant_bbva", type=["xlsx", "xls"],
                                                label_visibility="collapsed", key="cc_ant_bbva")
     with col4:
         st.markdown('<div class="upload-label optional">Analista</div>', unsafe_allow_html=True)
@@ -611,6 +612,133 @@ with tab_bbva:
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 use_container_width=True,
                 key="dl_bbva_pendientes",
+            )
+
+
+# ═══════════════════════════════════════════════
+# TAB SUPERVIELLE (conciliación completa: logica_supervielle_completa.py, motor de Hipotecario)
+# ═══════════════════════════════════════════════
+with tab_supervielle:
+    st.markdown("<br>", unsafe_allow_html=True)
+    col1, col2 = st.columns(2)
+    with col1:
+        st.markdown('<div class="upload-label">Mayor</div>', unsafe_allow_html=True)
+        archivo_mayor_supervielle = st.file_uploader("mayor_supervielle", type=["xlsx","xls"],
+                                              label_visibility="collapsed", key="mayor_supervielle")
+    with col2:
+        st.markdown('<div class="upload-label">Extracto Supervielle</div>', unsafe_allow_html=True)
+        archivo_extracto_supervielle = st.file_uploader("extracto_supervielle", type=["xlsx","xls"],
+                                                 label_visibility="collapsed", key="extracto_supervielle")
+
+    st.caption("Cada cuenta se concilia por separado, con su mayor y su extracto: la cuenta sale del "
+               "nombre del archivo del extracto (\"... cta 4513-3.xlsx\"). Conviene exportar el Mayor desde el "
+               "mes de la conciliación anterior para detectar asientos cargados con fecha ya conciliada.")
+
+    col3, col4 = st.columns(2)
+    with col3:
+        st.markdown('<div class="upload-label optional">Conciliación anterior</div>', unsafe_allow_html=True)
+        archivo_cc_ant_supervielle = st.file_uploader("cc_ant_supervielle", type=["xlsx", "xls"],
+                                               label_visibility="collapsed", key="cc_ant_supervielle")
+    with col4:
+        st.markdown('<div class="upload-label optional">Analista</div>', unsafe_allow_html=True)
+        analista_supervielle = st.text_input("analista_supervielle", label_visibility="collapsed", key="analista_supervielle")
+
+    st.markdown("<hr class='divider'>", unsafe_allow_html=True)
+
+    todo_ok_supervielle = all([archivo_mayor_supervielle, archivo_extracto_supervielle])
+    if not todo_ok_supervielle:
+        st.info("Cargá el Mayor y el Extracto para habilitar la conciliación.")
+    elif archivo_cc_ant_supervielle is None:
+        st.info("Sin conciliación anterior no se controlan pendientes ni asientos retroactivos.")
+
+    boton_supervielle = st.button("Conciliar Supervielle", disabled=not todo_ok_supervielle,
+                           use_container_width=True, key="btn_supervielle")
+
+    if boton_supervielle and todo_ok_supervielle:
+        with st.spinner("Procesando conciliación Supervielle..."):
+            try:
+                buf_supervielle, stats_supervielle = correr_conciliacion_supervielle(
+                    archivo_mayor=archivo_mayor_supervielle,
+                    archivo_extracto=archivo_extracto_supervielle,
+                    archivo_conciliacion_anterior=archivo_cc_ant_supervielle,
+                    analista=analista_supervielle or "",
+                )
+                st.session_state["resultado_supervielle"] = {"buf": buf_supervielle, "stats": stats_supervielle}
+            except Exception as e:
+                st.error(f"Error al procesar la conciliación Supervielle: {e}")
+
+    if "resultado_supervielle" in st.session_state:
+        r = st.session_state["resultado_supervielle"]
+        s = r["stats"]
+
+        def _fmt(v):
+            if v is None:
+                return "-"
+            return f"{v:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+        st.markdown("<hr class='divider'>", unsafe_allow_html=True)
+        if s.get("cuenta"):
+            st.info(f"Cuenta: {s['cuenta']}" + (f" — modo respecto de la conciliación anterior: {s['modo']}"
+                                                if s.get("modo") else ""))
+        for clave in ("aviso_cuenta", "aviso_mayor", "aviso_posterior", "aviso_extracto"):
+            if s.get(clave):
+                st.warning(s[clave])
+
+        dif = s.get("diferencia") or 0
+        clase_dif = "error" if abs(dif) >= 1 else "metric-card"
+
+        st.markdown(f"""
+        <div class="metric-row">
+            <div class="metric-card">
+                <div class="metric-value">{_fmt(s.get('saldo_mayor_final'))}</div>
+                <div class="metric-label">Saldo contable</div>
+            </div>
+            <div class="metric-card">
+                <div class="metric-value">{_fmt(s.get('saldo_ext_final'))}</div>
+                <div class="metric-label">Saldo extracto</div>
+            </div>
+            <div class="metric-card {clase_dif}">
+                <div class="metric-value">{_fmt(s.get('diferencia'))}</div>
+                <div class="metric-label">Diferencia</div>
+            </div>
+            <div class="metric-card">
+                <div class="metric-value">{s.get('lineas_cc', 0)}</div>
+                <div class="metric-label">Líneas CC</div>
+            </div>
+        </div>
+        """, unsafe_allow_html=True)
+
+        with st.expander("Detalle de la diferencia y pendientes anteriores"):
+            st.markdown(
+                f"- Diferencia heredada de la CC anterior: **{_fmt(s.get('dif_heredada'))}**\n"
+                f"- Centavos del cruce: **{_fmt(s.get('dif_cruce'))}**\n"
+                f"- Centavos de apareos: **{_fmt(s.get('dif_redondeo_apareo'))}**\n"
+                f"- Retroactivos identificados: **{_fmt(s.get('retro_identificado'))}**\n"
+                f"- Retroactivos sin identificar: **{_fmt(s.get('retro_no_identificado'))}**\n"
+                f"- Pendientes anteriores registrados: **{s.get('pendientes_anteriores_registrados', 0)}**\n"
+                f"- Pendientes anteriores vigentes: **{s.get('pendientes_anteriores_vigentes', 0)}**"
+            )
+
+        sufijo = ("_" + s["cuenta"].replace("Cta ", "").replace(" ", "")) if s.get("cuenta") else ""
+        st.markdown("<br>", unsafe_allow_html=True)
+        st.download_button(
+            label="Descargar conciliación Supervielle",
+            icon=":material/download:",
+            data=r["buf"],
+            file_name=f"conciliacion_supervielle{sufijo}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            use_container_width=True,
+            key="dl_supervielle",
+        )
+        if s.get("pendientes_xlsx"):
+            st.download_button(
+                label="Descargar pendientes por persona",
+                icon=":material/download:",
+                data=s["pendientes_xlsx"],
+                file_name=f"pendientes_supervielle{sufijo}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                use_container_width=True,
+                key="dl_supervielle_pendientes",
             )
 
 

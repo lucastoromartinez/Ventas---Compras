@@ -327,6 +327,9 @@ def categorizar_mayor(df: pd.DataFrame) -> pd.DataFrame:
     sin = df["conciliacion"] == "0"
     # Pagos al banco con serie de gastos (A1CG...) o centro de costo GB: gastos bancarios
     es_gb = terc.str.contains("hipotecario|bbva|frances", regex=True) & (serie.str.match(r"^A\d?CG$") | cc.eq("GB"))
+    # Supervielle: todo lo que se registra con el banco de tercero son gastos bancarios
+    # (Ronda: 'FC CON NC 09-2026', sin serie, es el neto de la factura y la nota de crédito del mes)
+    es_gb |= terc.str.contains("supervielle")
     df.loc[sin & es_gb, "conciliacion"] = "Gastos Bancarios"
     sin = df["conciliacion"] == "0"
     df.loc[sin & serie.str.contains("TP", na=False), "conciliacion"] = "Transf. entre cuentas"
@@ -384,7 +387,7 @@ def cruzar_mayor_extracto(mayor, extracto):
     return mayor.loc[im].reset_index(drop=True), extracto.loc[ie].reset_index(drop=True), fe, fm
 
 
-def cruzar_con_tolerancia(mayor, extracto, tolerancia_importe=0.5, tolerancia_dias=3):
+def cruzar_con_tolerancia(mayor, extracto, tolerancia_importe=0.5, tolerancia_dias=3, gb_mes_estricto=False):
     """Cruce 1: importe ± 0,50 y fecha ± 3 días, sobre lo que dejó el cruce 0."""
     mayor, extracto = mayor.reset_index(drop=True), extracto.reset_index(drop=True)
     usado_m, usado_e, im, ie = set(), set(), [], []
@@ -393,6 +396,11 @@ def cruzar_con_tolerancia(mayor, extracto, tolerancia_importe=0.5, tolerancia_di
         c = extracto[(~extracto.index.isin(usado_e))
                      & ((extracto["fecha"] - r["Fecha"]).abs() <= delta)
                      & ((extracto["importe"] - r["Importe"]).abs() <= tolerancia_importe)]
+        # Solo Supervielle (gb_mes_estricto): gastos bancarios y préstamo con mes en el comentario
+        # ('Pago GB 07-2026' fechado el 01/08) solo contra movimientos del banco de ese mes (Ronda
+        # ago-26: no aparearlo con la percepción del 03/08 por el mismo importe)
+        if gb_mes_estricto and r["conciliacion"] in CATEGORIAS_POR_MES and isinstance(r.get("mes_ref"), str):
+            c = c[c["fecha"].dt.strftime("%m-%y") == r["mes_ref"]]
         if c.empty:
             continue
         if len(c) > 1 and r["conciliacion"] == "Proveedores":
@@ -864,7 +872,7 @@ def _safe_concat(dfs):
     return pd.concat(dfs, ignore_index=True) if dfs else pd.DataFrame()
 
 
-def ejecutar_cruces(df_mayor_dep, df_extracto_dep, senas=False):
+def ejecutar_cruces(df_mayor_dep, df_extracto_dep, senas=False, gb_mes_estricto=False):
     """Corre todos los cruces y devuelve los DataFrames."""
     ext_cat = categorizar_extracto(df_extracto_dep, senas)
     may_cat = categorizar_mayor(df_mayor_dep)
@@ -888,7 +896,7 @@ def ejecutar_cruces(df_mayor_dep, df_extracto_dep, senas=False):
         ext_para_acred = ext_cat[~ext_cat["_rid"].isin(me0["_rid"])]
     else:
         mm0, me0, fe0, fm0 = cruzar_mayor_extracto(may_sin_acred, ext_sin_acred)
-    mm1, me1, fe1, fm1 = cruzar_con_tolerancia(fe0, fm0)
+    mm1, me1, fe1, fm1 = cruzar_con_tolerancia(fe0, fm0, gb_mes_estricto=gb_mes_estricto)
     mm2, me2, fe2, fm2 = cruzar_por_categoria(fe1, fm1)
     mm3, me3, fe3, fm3 = cruzar_proveedores(fe2, fm2)
     mm4, me4, fe4, fm4 = cruzar_tp(fe3, fm3)
@@ -1087,9 +1095,9 @@ def _a_bytes(archivo):
 # 1. CRUCE CON IDS
 # ─────────────────────────────────────────────────────────────────────────────
 
-def _correr_cruce_con_ids(df_mayor_dep, df_extracto_dep, senas=False):
+def _correr_cruce_con_ids(df_mayor_dep, df_extracto_dep, senas=False, gb_mes_estricto=False):
     """Corre el cruce (match 0 a 19) y separa, por _rid, qué quedó conciliado y qué no."""
-    r = ejecutar_cruces(df_mayor_dep, df_extracto_dep, senas)
+    r = ejecutar_cruces(df_mayor_dep, df_extracto_dep, senas, gb_mes_estricto)
     fe, fm = r["falta_extracto"], r["falta_mayor"]   # fe = renglones del MAYOR; fm = del EXTRACTO
     rid_m_pend = set(fe["_rid"].dropna().astype(str)) - {""}
     rid_fm = fm["_rid"].fillna("").astype(str)
@@ -1327,6 +1335,20 @@ def leer_conciliacion_anterior(archivo, cuenta=None, saldo_ext_inicio=None, sald
     if not lin.empty:
         lin = _completar_lineas_sin_dato(lin, xls)
 
+    # Saldo contable que no es un número (fórmula rota: '#REF!' en la manual de Supervielle EASA
+    # may-26): se reconstruye con el saldo del extracto y los pendientes de la hoja, suponiendo
+    # diferencia 0, y se avisa. Con un saldo válido no cambia nada.
+    aviso_lectura = None
+    if not isinstance(blo["saldo_contable"], (int, float)) and isinstance(blo["saldo_extracto"], (int, float)):
+        efecto = (lin.loc[lin["lado"] == "E", "importe"].sum() - lin.loc[lin["lado"] == "M", "importe"].sum()
+                  if not lin.empty else 0.0)
+        original = blo["saldo_contable"]
+        blo["saldo_contable"] = round(float(blo["saldo_extracto"]) - float(efecto), 2)
+        blo["diferencia"] = 0.0
+        aviso_lectura = (f"La conciliación anterior no trae un saldo contable válido ({original}): se tomó "
+                         f"{blo['saldo_contable']:,.2f} (saldo del extracto menos sus pendientes, con "
+                         f"diferencia 0). Verificar contra el mayor.")
+
     # Pendientes anteriores que esa corrida compensó contra asientos o movimientos de su
     # propio período (hoja "Cruces pend. anteriores"). Ya no figuran en su CC, pero si la
     # próxima corrida es del mismo mes, el período se recalcula entero y hay que volver a
@@ -1364,7 +1386,7 @@ def leer_conciliacion_anterior(archivo, cuenta=None, saldo_ext_inicio=None, sald
         "diferencia": blo["diferencia"], "snapshot_mayor": snap, "foto_mayor": foto,
         "saldo_anterior_mayor": saldo_ant, "desde": ext_desde, "hasta": ext_hasta,
         "otras_cuentas": [c for c in bloques if c != cuenta and c in con_saldo],
-        "razon_social": razon_social, "criterio_cuenta": criterio,
+        "razon_social": razon_social, "criterio_cuenta": criterio, "aviso_lectura": aviso_lectura,
     }
 
 
@@ -1941,7 +1963,7 @@ def _razon_social_anterior(contenido):
 def correr_conciliacion_completa(archivo_mayor, archivo_extracto, archivo_conciliacion_anterior=None,
                                  analista="", razon_social=None, banco=BANCO, cuenta=None,
                                  archivos_conciliaciones_previas=None, normalizar_extracto=None,
-                                 senas=None, etiquetas=None, persona_de=None):
+                                 senas=None, etiquetas=None, persona_de=None, gb_mes_estricto=False):
     """Motor común de la conciliación completa (Hipotecario y BBVA).
     Parámetros para otros bancos (los usa logica_bbva_completa):
       normalizar_extracto: función DataFrame crudo -> extracto normalizado (mismas columnas
@@ -1950,7 +1972,10 @@ def correr_conciliacion_completa(archivo_mayor, archivo_extracto, archivo_concil
       senas: True/False fuerza la conciliación de Cobranzas/Señas por total (si es None,
         se decide por SOCIEDADES_COBRANZAS_SENAS).
       etiquetas: {categoría: texto} para las líneas agrupadas de la CC.
-      persona_de: función categoría -> persona del libro de pendientes."""
+      persona_de: función categoría -> persona del libro de pendientes.
+      gb_mes_estricto: (Supervielle) los GB y préstamos con mes en el comentario se cruzan con
+        tolerancia solo contra el banco de ese mes, y los del período de un mes anterior se
+        netean contra el pendiente anterior de ese mes. False: como siempre (Hipotecario, BBVA)."""
     # ── Carga ────────────────────────────────────────────────────────────────
     b_mayor, b_ext = _a_bytes(archivo_mayor), _a_bytes(archivo_extracto)
     raw_m = load_excel_file(BytesIO(b_mayor))
@@ -2018,7 +2043,7 @@ def correr_conciliacion_completa(archivo_mayor, archivo_extracto, archivo_concil
     if not senas and categorizar_mayor(movs)["conciliacion"].eq(COBRANZAS_SENAS).any():
         aviso_senas = ("El mayor tiene asientos 'Acreditación Señas' pero la sociedad no está marcada para "
                        "conciliar Cobranzas/Señas por total (SOCIEDADES_COBRANZAS_SENAS). Indicar la razón social.")
-    may, ext_c, bytes_cruce, dif_cruce_df, stats_cruce = _correr_cruce_con_ids(actuales.reset_index(drop=True), ext, senas)
+    may, ext_c, bytes_cruce, dif_cruce_df, stats_cruce = _correr_cruce_con_ids(actuales.reset_index(drop=True), ext, senas, gb_mes_estricto)
     dif_cruce = (may.loc[~may["pendiente"], "Importe"].sum() - ext_c.loc[~ext_c["pendiente"], "importe"].sum()
                  + pd.to_numeric(dif_cruce_df["importe"], errors="coerce").sum())
 
@@ -2474,7 +2499,7 @@ def correr_conciliacion_completa(archivo_mayor, archivo_extracto, archivo_concil
     control["dif_redondeo_apareo"] = conc.loc[conc["lado"] == "M", "importe"].sum() \
         - conc.loc[conc["lado"] == "E", "importe"].sum() + dif_lineas
 
-    lineas_cc, detalle, dif_neteo = _armar_lineas_cc(P, hasta, etiquetas)
+    lineas_cc, detalle, dif_neteo = _armar_lineas_cc(P, hasta, etiquetas, gb_mes_estricto)
     control["dif_cruce"] = control["dif_cruce"] + dif_neteo
     total = saldo_mayor_final - lineas_cc.query("seccion=='ING_MAYOR'")["importe_hoja"].sum() \
         + lineas_cc.query("seccion=='SAL_MAYOR'")["importe_hoja"].sum() \
@@ -2500,6 +2525,8 @@ def correr_conciliacion_completa(archivo_mayor, archivo_extracto, archivo_concil
     except Exception as ex:   # el libro de pendientes no debe impedir la conciliación
         pendientes_xlsx = None
         control["aviso_pendientes"] = f"No se pudo armar el libro de pendientes: {ex}"
+    if ant is not None and ant.get("aviso_lectura"):
+        control["aviso_cuenta"] = " / ".join(x for x in (control.get("aviso_cuenta"), ant["aviso_lectura"]) if x)
     stats = {k: control.get(k) for k in ("modo", "saldo_mayor_final", "saldo_ext_final", "diferencia",
                                           "dif_heredada", "retro_identificado", "retro_no_identificado",
                                           "dif_cruce", "dif_redondeo_apareo", "aviso_mayor", "aviso_posterior",
@@ -2511,6 +2538,7 @@ def correr_conciliacion_completa(archivo_mayor, archivo_extracto, archivo_concil
     stats["pendientes_anteriores_registrados"] = int((estado_ant.get("estado", pd.Series(dtype=str)) == "Registrado").sum()) if len(estado_ant) else 0
     stats["pendientes_anteriores_vigentes"] = int((estado_ant.get("estado", pd.Series(dtype=str)) == "Vigente").sum()) if len(estado_ant) else 0
     stats["pendientes_xlsx"] = pendientes_xlsx
+    stats["cuenta"] = control.get("cuenta")   # la elegida en la conciliación anterior, si no vino
     return buf, stats
 
 
@@ -2550,7 +2578,7 @@ def _signos_invertidos(pend):
     return out
 
 
-def _armar_lineas_cc(P, hasta, etiquetas=None):
+def _armar_lineas_cc(P, hasta, etiquetas=None, gb_mes_estricto=False):
     pend = P[P["estado"] == "pendiente"].copy()
     rotulo = {**CATEGORIAS_AGRUPADAS, **(etiquetas or {})}
     lineas, det, centavos_neteo = [], [], []
@@ -2568,9 +2596,41 @@ def _armar_lineas_cc(P, hasta, etiquetas=None):
     # octubre no se netea contra el GB de octubre: va como GB 09-26).
     agr = pend[(pend["origen"] == "Período") & pend["categoria"].isin(CATEGORIAS_AGRUPADAS)].copy()
     agr["_mes"] = np.where(agr["categoria"].isin(CATEGORIAS_POR_MES), agr["mes_ref"].fillna(sufijo).astype(str), sufijo)
-    for (cat, mes), g in agr.groupby(["categoria", "_mes"]):
+    usados_per = []
+    agr["_cat"] = agr["categoria"]
+    fusion = set()
+    if gb_mes_estricto and len(agr):
+        # Supervielle factura en un mismo comprobante los gastos y la cuota del préstamo ('Pago GB FC
+        # 09-2026' 7.317.240,97 = cuota 7.231.173,67 + gastos): si en un mes el GB y el préstamo
+        # quedan de lados opuestos, van netos en una sola línea "GB y Prestamo mm-yy" (9dD sep-26)
+        def _efecto(d):
+            return d.loc[d["lado"] == "E", "importe"].sum() - d.loc[d["lado"] == "M", "importe"].sum()
+        pend_ant = pend[pend["origen"] == "Pendiente anterior"]
+        for mes in agr["_mes"].unique():
+            lados = []
+            for cat in ("Gastos Bancarios", "Prestamo"):
+                d = pd.concat([agr[(agr["categoria"] == cat) & (agr["_mes"] == mes)],
+                               pend_ant[(pend_ant["categoria"] == cat) & (pend_ant["mes_ref"].astype(str) == str(mes))]
+                               if mes != sufijo else pend_ant.iloc[0:0]])
+                lados.append(_efecto(d) if len(d) else 0.0)
+            if lados[0] * lados[1] < 0:
+                fusion.add(mes)
+                agr.loc[(agr["categoria"] == "Prestamo") & (agr["_mes"] == mes), "_cat"] = "Gastos Bancarios"
+    for (cat, mes), g in agr.groupby(["_cat", "_mes"]):
         etiqueta = rotulo[cat]
         etiqueta = f"{etiqueta} {mes}" if etiqueta in ("GB", "Prestamo", "Plan Afip") else etiqueta
+        if cat == "Gastos Bancarios" and mes in fusion:
+            etiqueta = f"{etiqueta.split(' ')[0]} y Prestamo {mes}"
+        # Solo Supervielle (gb_mes_estricto): asientos del período de un mes anterior ('Pago FC GB 07-2026' fechado el 01/08): se
+        # netean contra el pendiente anterior de la misma categoría y mes y queda la diferencia
+        # (Supervielle Ronda ago-26: GB 07-26 89.353,19 del banco - 89.328,82 cargado = 24,37).
+        pa = pend.iloc[0:0]
+        if gb_mes_estricto and cat in CATEGORIAS_POR_MES and mes != sufijo:
+            cats = ["Gastos Bancarios", "Prestamo"] if mes in fusion and cat == "Gastos Bancarios" else [cat]
+            pa = pend[(pend["origen"] == "Pendiente anterior") & pend["categoria"].isin(cats)
+                      & (pend["mes_ref"].astype(str) == str(mes)) & ~pend.index.isin(usados_per)]
+            usados_per += list(pa.index)
+        g = pd.concat([g, pa])
         sm, se = g.loc[g["lado"] == "M", "importe"].sum(), g.loc[g["lado"] == "E", "importe"].sum()
         efecto = se - sm  # efecto sobre el total de la hoja
         if abs(efecto) < TOL_LINEA_DIFERENCIA:
@@ -2585,8 +2645,12 @@ def _armar_lineas_cc(P, hasta, etiquetas=None):
         if str(cat).startswith("Acred.") or cat in ("Propinas", COBRANZAS_SENAS):
             sec, obs = (("CRED_BANCO", f"{etiqueta} pendiente de registrar") if efecto > 0
                         else ("ING_MAYOR", f"{etiqueta} registrada de más en el mayor"))
-        agregar(sec, None if sm == 0 else g["fecha"].max(), etiqueta, abs(efecto), obs, g, "Período")
-    resto = pend.drop(agr.index)
+        if len(pa):
+            obs = (f"Pendiente anterior {abs(pa['importe'].sum()):,.2f} neto de lo cargado en el período "
+                   f"{abs(g.loc[~g.index.isin(pa.index), 'importe'].sum()):,.2f}")
+        agregar(sec, None if sm == 0 else g["fecha"].max(), etiqueta, abs(efecto), obs, g,
+                "Pendiente anterior" if len(pa) else "Período")
+    resto = pend.drop(list(agr.index) + usados_per)
 
     # Asientos cargados con fecha ya conciliada de categorías agrupadas: una línea por
     # categoría y mes, como lo presenta el equipo ("GB 07-26 cargado con fecha ya conciliada")
