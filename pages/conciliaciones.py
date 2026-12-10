@@ -4,6 +4,7 @@ from logica_galicia     import correr_conciliacion_galicia
 from logica_galicia_completa import correr_conciliacion_galicia as correr_conciliacion_galicia_completa
 from logica_hipotecario import correr_conciliacion_hipotecario
 from logica_hipotecario_completa import correr_conciliacion_hipotecario as correr_conciliacion_hipotecario_completa
+from logica_bbva_completa import correr_conciliacion_bbva
 from logica_cupones     import correr_conciliacion_cupones_plantilla
 from logica_fiser       import correr_conciliacion_fiser
 from logica_mercadopago import correr_conciliacion_mercadopago
@@ -16,8 +17,8 @@ encabezado(
     "Conciliaciones / Bancos",
 )
 
-tab_galicia, tab_hipotecario, tab_cupones, tab_fiser, tab_mp = st.tabs(
-    ["Banco Galicia", "Banco Hipotecario", "Cupones", "Fiser", "Mercado Pago"]
+tab_galicia, tab_hipotecario, tab_bbva, tab_cupones, tab_fiser, tab_mp = st.tabs(
+    ["Banco Galicia", "Banco Hipotecario", "Banco BBVA", "Cupones", "Fiser", "Mercado Pago"]
 )
 
 
@@ -485,6 +486,133 @@ with tab_hipotecario:
                 file_name="conciliacion_hipotecario.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 use_container_width=True,
+            )
+
+
+# ═══════════════════════════════════════════════
+# TAB BBVA (conciliación completa: logica_bbva_completa.py, motor de Hipotecario)
+# ═══════════════════════════════════════════════
+with tab_bbva:
+    st.markdown("<br>", unsafe_allow_html=True)
+    col1, col2 = st.columns(2)
+    with col1:
+        st.markdown('<div class="upload-label">Mayor de la cuenta</div>', unsafe_allow_html=True)
+        archivo_mayor_bbva = st.file_uploader("mayor_bbva", type=["xlsx","xls"],
+                                              label_visibility="collapsed", key="mayor_bbva")
+    with col2:
+        st.markdown('<div class="upload-label">Extracto BBVA (Movimientos Históricos)</div>', unsafe_allow_html=True)
+        archivo_extracto_bbva = st.file_uploader("extracto_bbva", type=["xlsx","xls"],
+                                                 label_visibility="collapsed", key="extracto_bbva")
+
+    st.caption("Cada cuenta se concilia por separado, con su mayor y su extracto: la cuenta sale del "
+               "encabezado del extracto. Conviene exportar el Mayor desde el mes de la conciliación "
+               "anterior para detectar asientos cargados con fecha ya conciliada.")
+
+    col3, col4 = st.columns(2)
+    with col3:
+        st.markdown('<div class="upload-label optional">Conciliación anterior</div>', unsafe_allow_html=True)
+        archivo_cc_ant_bbva = st.file_uploader("cc_ant_bbva", type=["xlsx"],
+                                               label_visibility="collapsed", key="cc_ant_bbva")
+    with col4:
+        st.markdown('<div class="upload-label optional">Analista</div>', unsafe_allow_html=True)
+        analista_bbva = st.text_input("analista_bbva", label_visibility="collapsed", key="analista_bbva")
+
+    st.markdown("<hr class='divider'>", unsafe_allow_html=True)
+
+    todo_ok_bbva = all([archivo_mayor_bbva, archivo_extracto_bbva])
+    if not todo_ok_bbva:
+        st.info("Cargá el Mayor y el Extracto para habilitar la conciliación.")
+    elif archivo_cc_ant_bbva is None:
+        st.info("Sin conciliación anterior no se controlan pendientes ni asientos retroactivos.")
+
+    boton_bbva = st.button("Conciliar BBVA", disabled=not todo_ok_bbva,
+                           use_container_width=True, key="btn_bbva")
+
+    if boton_bbva and todo_ok_bbva:
+        with st.spinner("Procesando conciliación BBVA..."):
+            try:
+                buf_bbva, stats_bbva = correr_conciliacion_bbva(
+                    archivo_mayor=archivo_mayor_bbva,
+                    archivo_extracto=archivo_extracto_bbva,
+                    archivo_conciliacion_anterior=archivo_cc_ant_bbva,
+                    analista=analista_bbva or "",
+                )
+                st.session_state["resultado_bbva"] = {"buf": buf_bbva, "stats": stats_bbva}
+            except Exception as e:
+                st.error(f"Error al procesar la conciliación BBVA: {e}")
+
+    if "resultado_bbva" in st.session_state:
+        r = st.session_state["resultado_bbva"]
+        s = r["stats"]
+
+        def _fmt(v):
+            if v is None:
+                return "-"
+            return f"{v:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+        st.markdown("<hr class='divider'>", unsafe_allow_html=True)
+        if s.get("cuenta"):
+            st.info(f"Cuenta: {s['cuenta']}" + (f" — modo respecto de la conciliación anterior: {s['modo']}"
+                                                if s.get("modo") else ""))
+        for clave in ("aviso_cuenta", "aviso_mayor", "aviso_posterior", "aviso_extracto"):
+            if s.get(clave):
+                st.warning(s[clave])
+
+        dif = s.get("diferencia") or 0
+        clase_dif = "error" if abs(dif) >= 1 else "metric-card"
+
+        st.markdown(f"""
+        <div class="metric-row">
+            <div class="metric-card">
+                <div class="metric-value">{_fmt(s.get('saldo_mayor_final'))}</div>
+                <div class="metric-label">Saldo contable</div>
+            </div>
+            <div class="metric-card">
+                <div class="metric-value">{_fmt(s.get('saldo_ext_final'))}</div>
+                <div class="metric-label">Saldo extracto</div>
+            </div>
+            <div class="metric-card {clase_dif}">
+                <div class="metric-value">{_fmt(s.get('diferencia'))}</div>
+                <div class="metric-label">Diferencia</div>
+            </div>
+            <div class="metric-card">
+                <div class="metric-value">{s.get('lineas_cc', 0)}</div>
+                <div class="metric-label">Líneas CC</div>
+            </div>
+        </div>
+        """, unsafe_allow_html=True)
+
+        with st.expander("Detalle de la diferencia y pendientes anteriores"):
+            st.markdown(
+                f"- Diferencia heredada de la CC anterior: **{_fmt(s.get('dif_heredada'))}**\n"
+                f"- Centavos del cruce: **{_fmt(s.get('dif_cruce'))}**\n"
+                f"- Centavos de apareos: **{_fmt(s.get('dif_redondeo_apareo'))}**\n"
+                f"- Retroactivos identificados: **{_fmt(s.get('retro_identificado'))}**\n"
+                f"- Retroactivos sin identificar: **{_fmt(s.get('retro_no_identificado'))}**\n"
+                f"- Pendientes anteriores registrados: **{s.get('pendientes_anteriores_registrados', 0)}**\n"
+                f"- Pendientes anteriores vigentes: **{s.get('pendientes_anteriores_vigentes', 0)}**"
+            )
+
+        sufijo = ("_" + s["cuenta"].replace("Cta ", "").replace(" ", "")) if s.get("cuenta") else ""
+        st.markdown("<br>", unsafe_allow_html=True)
+        st.download_button(
+            label="Descargar conciliación BBVA",
+            icon=":material/download:",
+            data=r["buf"],
+            file_name=f"conciliacion_bbva{sufijo}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            use_container_width=True,
+            key="dl_bbva",
+        )
+        if s.get("pendientes_xlsx"):
+            st.download_button(
+                label="Descargar pendientes por persona",
+                icon=":material/download:",
+                data=s["pendientes_xlsx"],
+                file_name=f"pendientes_bbva{sufijo}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                use_container_width=True,
+                key="dl_bbva_pendientes",
             )
 
 
