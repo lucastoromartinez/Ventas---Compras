@@ -494,11 +494,11 @@ with tab_bbva:
     st.markdown("<br>", unsafe_allow_html=True)
     col1, col2 = st.columns(2)
     with col1:
-        st.markdown('<div class="upload-label">Mayor de la cuenta</div>', unsafe_allow_html=True)
+        st.markdown('<div class="upload-label">Mayor</div>', unsafe_allow_html=True)
         archivo_mayor_bbva = st.file_uploader("mayor_bbva", type=["xlsx","xls"],
                                               label_visibility="collapsed", key="mayor_bbva")
     with col2:
-        st.markdown('<div class="upload-label">Extracto BBVA (Movimientos Históricos)</div>', unsafe_allow_html=True)
+        st.markdown('<div class="upload-label">Extracto BBVA</div>', unsafe_allow_html=True)
         archivo_extracto_bbva = st.file_uploader("extracto_bbva", type=["xlsx","xls"],
                                                  label_visibility="collapsed", key="extracto_bbva")
 
