@@ -140,4 +140,5 @@ if "resultado_compras" in st.session_state:
         file_name=f"reporte_{r.get('sociedad') or 'cruce'}.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         use_container_width=True,
+        on_click="ignore",
     )

@@ -211,11 +211,13 @@ if clave_estado in st.session_state:
             "Papeles de trabajo", data=r["trabajo"],
             file_name=r["nombre"].replace(".xlsx", "_trabajo.zip"), mime="application/zip",
             icon=":material/folder_zip:", use_container_width=True, key=f"dl_trabajo_{pre}",
+            on_click="ignore",
         )
         d2.download_button(
             "Conciliación", data=r["excel"], file_name=r["nombre"], type="primary",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             icon=":material/download:", use_container_width=True, key=f"dl_{pre}",
+            on_click="ignore",
         )
 
     if s["valido"]:

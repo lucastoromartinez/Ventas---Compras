@@ -169,4 +169,5 @@ if "resultado_reporting" in st.session_state:
         file_name=s["nombre"],
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         use_container_width=True,
+        on_click="ignore",
     )

@@ -121,7 +121,8 @@ if submodulo_actual == "Cruce Ventas":
                 file_name=f"faltante_definitivo_{key_suffix}.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 use_container_width=True,
-                key=f"dl_{key_suffix}"
+                key=f"dl_{key_suffix}",
+                on_click="ignore",
             )
 
     tab1, tab2, tab3 = st.tabs(["9dD y ERSA", "Ronda", "EASA"])
@@ -230,4 +231,5 @@ elif submodulo_actual == "Ventas Registro":
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             use_container_width=True,
             key="dl_ventas_hio",
+            on_click="ignore",
         )

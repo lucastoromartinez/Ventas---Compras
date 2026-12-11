@@ -136,6 +136,7 @@ if submodulo_actual == "Percepciones IIBB CABA":
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             use_container_width=True,
             key="dl_percepciones",
+            on_click="ignore",
         )
 
 
@@ -231,6 +232,7 @@ elif submodulo_actual == "Percepciones IIBB PBA":
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             use_container_width=True,
             key="dl_percepciones_pba",
+            on_click="ignore",
         )
 
 
@@ -326,6 +328,7 @@ elif submodulo_actual == "Retenciones IIBB CABA":
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             use_container_width=True,
             key="dl_retenciones",
+            on_click="ignore",
         )
 
 
@@ -434,6 +437,7 @@ elif submodulo_actual == "Retenciones IIBB PBA":
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 use_container_width=True,
                 key="dl_sirtac",
+                on_click="ignore",
             )
 
     # ─────────────────────────────────────────
@@ -524,4 +528,5 @@ elif submodulo_actual == "Retenciones IIBB PBA":
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 use_container_width=True,
                 key="dl_sircreb",
+                on_click="ignore",
             )

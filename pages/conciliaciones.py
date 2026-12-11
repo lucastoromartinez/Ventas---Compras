@@ -170,6 +170,7 @@ if banco_actual == "Banco Galicia":
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 use_container_width=True,
                 key="dl_galicia_completa",
+                on_click="ignore",
             )
 
             # Libro aparte: pendientes del banco repartidos por persona
@@ -182,6 +183,7 @@ if banco_actual == "Banco Galicia":
                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     use_container_width=True,
                     key="dl_galicia_pendientes",
+                    on_click="ignore",
                 )
 
     # ─────────────────────────────────────────
@@ -281,6 +283,7 @@ if banco_actual == "Banco Galicia":
                 file_name="conciliacion_galicia.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 use_container_width=True,
+                on_click="ignore",
             )
 
 
@@ -409,6 +412,7 @@ elif banco_actual == "Banco Hipotecario":
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 use_container_width=True,
                 key="dl_hipotecario_completa",
+                on_click="ignore",
             )
 
             # Libro aparte: pendientes del banco repartidos por persona
@@ -421,6 +425,7 @@ elif banco_actual == "Banco Hipotecario":
                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     use_container_width=True,
                     key="dl_hipotecario_pendientes",
+                    on_click="ignore",
                 )
 
     # ─────────────────────────────────────────
@@ -496,6 +501,7 @@ elif banco_actual == "Banco Hipotecario":
                 file_name="conciliacion_hipotecario.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 use_container_width=True,
+                on_click="ignore",
             )
 
 
@@ -613,6 +619,7 @@ elif banco_actual == "Banco BBVA":
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             use_container_width=True,
             key="dl_bbva",
+            on_click="ignore",
         )
         if s.get("pendientes_xlsx"):
             st.download_button(
@@ -623,6 +630,7 @@ elif banco_actual == "Banco BBVA":
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 use_container_width=True,
                 key="dl_bbva_pendientes",
+                on_click="ignore",
             )
 
 
@@ -740,6 +748,7 @@ elif banco_actual == "Banco Supervielle":
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             use_container_width=True,
             key="dl_supervielle",
+            on_click="ignore",
         )
         if s.get("pendientes_xlsx"):
             st.download_button(
@@ -750,6 +759,7 @@ elif banco_actual == "Banco Supervielle":
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 use_container_width=True,
                 key="dl_supervielle_pendientes",
+                on_click="ignore",
             )
 
 
@@ -867,6 +877,7 @@ elif banco_actual == "Banco Santander":
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             use_container_width=True,
             key="dl_santander",
+            on_click="ignore",
         )
         if s.get("pendientes_xlsx"):
             st.download_button(
@@ -877,6 +888,7 @@ elif banco_actual == "Banco Santander":
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 use_container_width=True,
                 key="dl_santander_pendientes",
+                on_click="ignore",
             )
 
 
@@ -994,6 +1006,7 @@ elif banco_actual == "Banco Nación":
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             use_container_width=True,
             key="dl_nacion",
+            on_click="ignore",
         )
         if s.get("pendientes_xlsx"):
             st.download_button(
@@ -1004,6 +1017,7 @@ elif banco_actual == "Banco Nación":
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 use_container_width=True,
                 key="dl_nacion_pendientes",
+                on_click="ignore",
             )
 
 
@@ -1136,4 +1150,5 @@ elif banco_actual == "Mercado Pago":
             file_name="conciliacion_mercadopago.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             use_container_width=True,
+            on_click="ignore",
         )

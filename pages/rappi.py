@@ -132,7 +132,8 @@ with tab_liquidaciones:
                 file_name="resultados_rappi.zip",
                 mime="application/zip",
                 use_container_width=True,
-                key="dl_rappi"
+                key="dl_rappi",
+                on_click="ignore",
             )
 
     else:
@@ -191,7 +192,8 @@ with tab_liquidaciones:
                 file_name="resumen_facturas.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 use_container_width=True,
-                key="dl_rappi_facturas"
+                key="dl_rappi_facturas",
+                on_click="ignore",
             )
 
 
@@ -409,7 +411,8 @@ with tab_conciliacion:
                 file_name=f"conciliacion_rappi_easa_{c['mes']:02d}_{c['anio']}.zip",
                 mime="application/zip",
                 use_container_width=True,
-                key="dl_conciliacion_easa"
+                key="dl_conciliacion_easa",
+                on_click="ignore",
             )
 
     with tab_ronda:
@@ -625,7 +628,8 @@ with tab_conciliacion:
                 file_name=f"conciliacion_rappi_ronda_{s['mes_numero']:02d}_{s['anio']}.zip",
                 mime="application/zip",
                 use_container_width=True,
-                key="dl_conciliacion_ronda"
+                key="dl_conciliacion_ronda",
+                on_click="ignore",
             )
 
 
@@ -709,5 +713,6 @@ with tab_atalaya:
             file_name="cruce_rappi_atalaya.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             use_container_width=True,
-            key="dl_atalaya"
+            key="dl_atalaya",
+            on_click="ignore",
         )

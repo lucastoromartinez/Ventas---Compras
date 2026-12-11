@@ -59,6 +59,7 @@ if "resultado_payway" in st.session_state:
         file_name="resumen_liquidaciones.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         use_container_width=True,
-        key="dl_payway"
+        key="dl_payway",
+        on_click="ignore",
     )
 

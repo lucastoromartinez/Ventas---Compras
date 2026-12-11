@@ -113,4 +113,5 @@ if "resultado_tesoreria" in st.session_state:
         file_name="reporte_tesoreria.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         use_container_width=True,
+        on_click="ignore",
     )
