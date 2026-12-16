@@ -1,4 +1,6 @@
 import re
+from itertools import combinations
+from math import comb
 
 import pandas as pd
 from rapidfuzz import fuzz
@@ -104,6 +106,8 @@ def cruzar_impuestos(
     cols_fecha: tuple[str, str] | None = None,
     solo_agrupado: set | None = None,
     revisar_comprobante: bool = False,
+    buscar_combinaciones: bool = True,
+    pct_diferencia_revisar: float = 1.0,
 ):
     """
     Cruza las líneas del organismo (df_arca) contra el sistema. Es el mismo
@@ -133,6 +137,24 @@ def cruzar_impuestos(
       PASO 8 - Línea del sistema sin proveedor (sin CUIT ni nombre) contra
                el total de cada proveedor del organismo: matchea solo si
                cierra un único proveedor.
+      PASO 9 - (buscar_combinaciones) Combinaciones dentro del proveedor:
+               un subconjunto de sus líneas libres del organismo contra un
+               subconjunto de las del sistema que cierre al centavo. Solo
+               matchea si la combinación es la única posible para esas
+               líneas (ver _combinaciones_del_proveedor).
+
+      PASO 10 - (revisar_comprobante y buscar_combinaciones) Errores de
+               carga del mismo proveedor: un dedazo (1 a 1: un dígito de
+               más o de menos, un dígito cambiado o dos dígitos vecinos
+               invertidos) o una diferencia de hasta pct_diferencia_revisar
+               % (1 a 1 y después grupos de 2 o 3 líneas contra 1). No es
+               match: va a revisar, y solo si ninguna de sus líneas tiene
+               otra explicación posible (ver _errores_del_proveedor).
+
+    En el PASO 4, antes de mandar a revisar, prueba si la diferencia son
+    notas de crédito libres del mismo CUIT (factura del sistema + NC =
+    línea del organismo, o al revés): si cierra al centavo y de una única
+    forma, es match 'cuit_neto_nc'.
 
     Si hay más de un candidato uno a uno, desempata por el mismo comprobante
     (cols_comprobante = pto venta / número del organismo y del sistema),
@@ -289,10 +311,29 @@ def cruzar_impuestos(
             a_libres.discard(a)
             s_libres.discard(otro_cuit[0])
 
+    def _neto_con_nc(a, s):
+        """
+        Factura del mismo comprobante con importe distinto: prueba si la
+        diferencia la explican NC libres del mismo CUIT (hasta 3) de un lado.
+        Devuelve ([idx organismo], [idx sistema]) si hay una única forma.
+        """
+        cuit = cuit_a.loc[a]
+        soluciones = []
+        ncs_s = [i for i in sorted(s_libres) if i != s and cuit_s.loc[i] == cuit and imp_s.loc[i] < 0]
+        ncs_a = [i for i in sorted(a_libres) if i != a and cuit_a.loc[i] == cuit and imp_a.loc[i] < 0]
+        for k in range(1, 4):
+            for sub in combinations(ncs_s, k):
+                if abs(imp_s.loc[s] + imp_s.loc[list(sub)].sum() - imp_a.loc[a]) <= TOL_COMBINACION:
+                    soluciones.append(([a], [s, *sub]))
+            for sub in combinations(ncs_a, k):
+                if abs(imp_a.loc[a] + imp_a.loc[list(sub)].sum() - imp_s.loc[s]) <= TOL_COMBINACION:
+                    soluciones.append(([a, *sub], [s]))
+        return soluciones[0] if len(soluciones) == 1 else None
+
     # PASO 4: CUIT + mismo comprobante, importe distinto (error de carga)
     if revisar_comprobante and cols_comprobante:
         for a in sorted(a_libres):
-            if not (cuit_a.loc[a] and pv_a.loc[a] and nc_a.loc[a]):
+            if a not in a_libres or not (cuit_a.loc[a] and pv_a.loc[a] and nc_a.loc[a]):
                 continue
             candidatos = sorted(
                 s for s in s_libres
@@ -301,6 +342,10 @@ def cruzar_impuestos(
                 and nc_s.loc[s] == nc_a.loc[a]
             )
             if candidatos:
+                neto = _neto_con_nc(a, candidatos[0]) if buscar_combinaciones else None
+                if neto:
+                    _registrar(neto[0], neto[1], "cuit_neto_nc", 100)
+                    continue
                 revisar.append((a, candidatos[0], "Importe"))
                 a_libres.discard(a)
                 s_libres.discard(candidatos[0])
@@ -405,7 +450,289 @@ def cruzar_impuestos(
         if len(que_cierran) == 1:
             _registrar(que_cierran[0], [s], "importe_proveedor_sumarizado", 100)
 
+    def _por_proveedor():
+        """
+        Líneas libres (importe distinto de 0) agrupadas por proveedor:
+        {(tipo, valor): ([idx organismo], [idx sistema])}. El organismo se
+        agrupa por CUIT (o nombre si no trae); el sistema va al CUIT del
+        organismo si coincide y, si no, al proveedor de nombre más parecido
+        (>= score_nombre_min).
+        """
+        proveedores = {}
+        for a in sorted(a_libres):
+            if imp_a.loc[a] == 0:
+                continue
+            clave = ("cuit", cuit_a.loc[a]) if cuit_a.loc[a] else (("nombre", nombre_a.loc[a]) if nombre_a.loc[a] else None)
+            if clave:
+                proveedores.setdefault(clave, ([], []))[0].append(a)
+
+        nombre_por_clave = {}
+        for (tipo_clave, valor), (lineas_a, _) in proveedores.items():
+            nombre_por_clave[(tipo_clave, valor)] = (
+                padron_comparable.get(valor) if tipo_clave == "cuit" else valor
+            ) or nombre_a.loc[lineas_a[0]]
+        cuits = {v for t, v in proveedores if t == "cuit"}
+
+        for s in sorted(s_libres):
+            if imp_s.loc[s] == 0:
+                continue
+            clave = ("cuit", cuit_s.loc[s]) if cuit_s.loc[s] in cuits else None
+            if clave is None and nombre_s.loc[s]:
+                puntajes = [
+                    (fuzz.token_sort_ratio(nombre_s.loc[s], nom), k)
+                    for k, nom in nombre_por_clave.items() if nom
+                ]
+                puntajes = [p for p in puntajes if p[0] >= score_nombre_min]
+                if puntajes:
+                    clave = max(puntajes, key=lambda p: (p[0], -len(p[1][1])))[1]
+            if clave:
+                proveedores[clave][1].append(s)
+        return {k: v for k, v in proveedores.items() if v[0] and v[1]}
+
+    # PASO 9: combinaciones dentro del mismo proveedor (subconjunto contra
+    # subconjunto, al centavo y sin ambigüedad)
+    if buscar_combinaciones:
+        for (tipo_clave, _), (lineas_a, lineas_s) in _por_proveedor().items():
+            for grupo_a, grupo_s in _combinaciones_del_proveedor(lineas_a, lineas_s, imp_a, imp_s):
+                score = 100
+                if tipo_clave == "nombre":
+                    score = max(
+                        fuzz.token_sort_ratio(nombre_a.loc[i], nombre_s.loc[j])
+                        for i in grupo_a for j in grupo_s
+                    )
+                _registrar(grupo_a, grupo_s, f"{tipo_clave}_combinacion", score)
+
+    # PASO 10: errores de carga del mismo proveedor (dedazo o diferencia
+    # chica) van a revisar, sin ambigüedad
+    if revisar_comprobante and buscar_combinaciones and pct_diferencia_revisar:
+        for lineas_a, lineas_s in _por_proveedor().values():
+            for grupo_a, grupo_s, comentario in _errores_del_proveedor(
+                lineas_a, lineas_s, imp_a, imp_s, pct_diferencia_revisar
+            ):
+                n = max(len(grupo_a), len(grupo_s))
+                for k in range(n):
+                    revisar.append((
+                        grupo_a[k] if k < len(grupo_a) else None,
+                        grupo_s[k] if k < len(grupo_s) else None,
+                        comentario,
+                    ))
+                a_libres.difference_update(grupo_a)
+                s_libres.difference_update(grupo_s)
+
     return matches, revisar
+
+
+# ─────────────────────────────────────────────
+# COMBINACIONES DENTRO DE UN PROVEEDOR (PASO 9)
+# ─────────────────────────────────────────────
+
+TOL_COMBINACION = 0.01        # al centavo, independiente del slider
+MAX_LINEAS_COMBINACION = 5    # líneas por lado en una combinación chica
+MAX_EXCLUIDAS_COMBINACION = 3 # "todo el proveedor menos hasta 3 líneas"
+MAX_SUBCONJUNTOS = 150_000    # tope de subconjuntos por lado
+MAX_SOLUCIONES = 300          # más que esto = ambiguo, no matchea
+
+
+def _sumas_subconjuntos(indices, importes):
+    """
+    {centavos: [frozenset de índices]} con los subconjuntos de hasta
+    MAX_LINEAS_COMBINACION líneas y, si hay más líneas, todo menos hasta
+    MAX_EXCLUIDAS_COMBINACION. Con muchas líneas baja los tamaños para no
+    pasar MAX_SUBCONJUNTOS.
+    """
+    n = len(indices)
+    centavos = {i: int(round(float(importes.loc[i]) * 100)) for i in indices}
+    total = sum(centavos.values())
+    todos = frozenset(indices)
+
+    max_k = 0
+    usados = 0
+    for k in range(1, min(MAX_LINEAS_COMBINACION, n) + 1):
+        if usados + comb(n, k) > MAX_SUBCONJUNTOS:
+            break
+        usados += comb(n, k)
+        max_k = k
+    max_excl = -1
+    if n > max_k:
+        for k in range(0, min(MAX_EXCLUIDAS_COMBINACION, n - max_k - 1) + 1):
+            if usados + comb(n, k) > MAX_SUBCONJUNTOS:
+                break
+            usados += comb(n, k)
+            max_excl = k
+
+    sumas = {}
+    for k in range(1, max_k + 1):
+        for sub in combinations(indices, k):
+            valor = sum(centavos[i] for i in sub)
+            if valor:
+                sumas.setdefault(valor, []).append(frozenset(sub))
+    for k in range(0, max_excl + 1):
+        for excl in combinations(indices, k):
+            valor = total - sum(centavos[i] for i in excl)
+            if valor:
+                sumas.setdefault(valor, []).append(todos - frozenset(excl))
+    return sumas
+
+
+def _soluciones(sumas_a, sumas_s):
+    """Pares (subconjunto organismo, subconjunto sistema) que cierran al centavo."""
+    tol = int(round(TOL_COMBINACION * 100))
+    soluciones = set()
+    for valor, subs_a in sumas_a.items():
+        for d in range(-tol, tol + 1):
+            for sub_s in sumas_s.get(valor + d, ()):
+                for sub_a in subs_a:
+                    soluciones.add((sub_a, sub_s))
+                    if len(soluciones) > MAX_SOLUCIONES:
+                        return None
+    return soluciones
+
+
+def _combinaciones_del_proveedor(lineas_a, lineas_s, imp_a, imp_s):
+    """
+    Busca, dentro de las líneas libres de un proveedor, combinaciones
+    organismo/sistema que cierren al centavo. Una combinación se acepta solo
+    si cualquier otra que use alguna de sus líneas la contiene entera (es
+    decir, es la suma de ella con otras): si hay dos formas distintas de
+    explicar las mismas líneas, no matchea. Devuelve una lista de
+    (grupo organismo, grupo sistema), disjuntos entre sí.
+    """
+    libres_a, libres_s = list(lineas_a), list(lineas_s)
+    elegidas = []
+    while libres_a and libres_s:
+        soluciones = _soluciones(
+            _sumas_subconjuntos(libres_a, imp_a), _sumas_subconjuntos(libres_s, imp_s)
+        )
+        if not soluciones:
+            break
+        orden = sorted(soluciones, key=lambda p: (len(p[0]) + len(p[1]), sorted(p[0]), sorted(p[1])))
+        elegida = None
+        for sub_a, sub_s in orden:
+            if all(
+                (otra_a.isdisjoint(sub_a) and otra_s.isdisjoint(sub_s))
+                or (otra_a >= sub_a and otra_s >= sub_s)
+                for otra_a, otra_s in soluciones
+            ):
+                elegida = (sub_a, sub_s)
+                break
+        if elegida is None:
+            break
+        elegidas.append((sorted(elegida[0]), sorted(elegida[1])))
+        libres_a = [i for i in libres_a if i not in elegida[0]]
+        libres_s = [i for i in libres_s if i not in elegida[1]]
+    return elegidas
+
+
+# ─────────────────────────────────────────────
+# ERRORES DE CARGA DENTRO DE UN PROVEEDOR (PASO 10)
+# ─────────────────────────────────────────────
+
+MAX_LINEAS_GRUPO_ERROR = 3    # grupos de hasta 3 líneas contra 1
+MAX_POOL_GRUPO_ERROR = 30     # con más líneas libres de un lado, solo dedazos
+
+
+def _fmt_ar(valor: float) -> str:
+    return f"{valor:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+def es_dedazo(x: float, y: float) -> bool:
+    """
+    Los dos importes (en centavos, sin signo) difieren en un dígito de más
+    o de menos, un dígito cambiado o dos dígitos vecinos invertidos. Tienen
+    que tener el mismo signo.
+    """
+    if x == 0 or y == 0 or (x < 0) != (y < 0):
+        return False
+    a, b = str(abs(int(round(x * 100)))), str(abs(int(round(y * 100))))
+    if a == b:
+        return False
+    if len(a) == len(b):
+        dif = [i for i in range(len(a)) if a[i] != b[i]]
+        if len(dif) == 1:
+            return True
+        return (
+            len(dif) == 2 and dif[1] == dif[0] + 1
+            and a[dif[0]] == b[dif[1]] and a[dif[1]] == b[dif[0]]
+        )
+    if abs(len(a) - len(b)) == 1:
+        largo, corto = (a, b) if len(a) > len(b) else (b, a)
+        return any(largo[:i] + largo[i + 1:] == corto for i in range(len(largo)))
+    return False
+
+
+def _pct_diferencia(x: float, y: float) -> float | None:
+    """Diferencia porcentual sobre el mayor; None si los signos no coinciden."""
+    if x == 0 or y == 0 or (x < 0) != (y < 0):
+        return None
+    return abs(x - y) / max(abs(x), abs(y)) * 100
+
+
+def _errores_del_proveedor(lineas_a, lineas_s, imp_a, imp_s, pct_max):
+    """
+    Pares organismo/sistema de un mismo proveedor que parecen errores de
+    carga. Va por tamaño: primero 1 a 1 (dedazo o diferencia <= pct_max %),
+    después 2 líneas contra 1 y 3 contra 1 (solo diferencia). Si el
+    proveedor tiene más de MAX_POOL_GRUPO_ERROR líneas libres de un lado,
+    solo busca dedazos. En cada tamaño
+    se acepta un candidato solo si ninguna de sus líneas aparece en otro
+    candidato de ese tamaño. Devuelve [(grupo organismo, grupo sistema,
+    comentario)].
+    """
+    libres_a, libres_s = list(lineas_a), list(lineas_s)
+    elegidos = []
+
+    def _aceptar(candidatos):
+        usos = {}
+        for grupo_a, grupo_s, _ in candidatos:
+            for i in grupo_a:
+                usos[("a", i)] = usos.get(("a", i), 0) + 1
+            for j in grupo_s:
+                usos[("s", j)] = usos.get(("s", j), 0) + 1
+        for grupo_a, grupo_s, comentario in candidatos:
+            if all(usos[("a", i)] == 1 for i in grupo_a) and all(usos[("s", j)] == 1 for j in grupo_s):
+                elegidos.append((list(grupo_a), list(grupo_s), comentario))
+                for i in grupo_a:
+                    libres_a.remove(i)
+                for j in grupo_s:
+                    libres_s.remove(j)
+
+    # Con muchas líneas libres siempre hay alguna a menos de pct_max % de
+    # otra por casualidad: ahí solo se buscan dedazos.
+    if len(libres_a) > MAX_POOL_GRUPO_ERROR or len(libres_s) > MAX_POOL_GRUPO_ERROR:
+        pct_max = -1
+
+    # 1 a 1
+    candidatos = []
+    for a in libres_a:
+        for s in libres_s:
+            x, y = float(imp_a.loc[a]), float(imp_s.loc[s])
+            pct = _pct_diferencia(x, y)
+            if pct is not None and pct <= pct_max:
+                candidatos.append(([a], [s], f"Diferencia {_fmt_ar(y - x)} ({_fmt_ar(pct)}%)"))
+            elif es_dedazo(x, y):
+                candidatos.append(([a], [s], f"Dedazo: sistema {_fmt_ar(y)} / organismo {_fmt_ar(x)}"))
+    _aceptar(candidatos)
+
+    # grupos de 2 y 3 líneas de un lado contra 1 del otro
+    for k in range(2, MAX_LINEAS_GRUPO_ERROR + 1 if pct_max >= 0 else 2):
+        candidatos = []
+        if len(libres_s) <= MAX_POOL_GRUPO_ERROR:
+            for a in libres_a:
+                for grupo_s in combinations(libres_s, k):
+                    x, y = float(imp_a.loc[a]), float(imp_s.loc[list(grupo_s)].sum())
+                    pct = _pct_diferencia(x, y)
+                    if pct is not None and pct <= pct_max:
+                        candidatos.append(([a], list(grupo_s), f"Diferencia {_fmt_ar(y - x)} ({_fmt_ar(pct)}%) - grupo"))
+        if len(libres_a) <= MAX_POOL_GRUPO_ERROR:
+            for s in libres_s:
+                for grupo_a in combinations(libres_a, k):
+                    x, y = float(imp_a.loc[list(grupo_a)].sum()), float(imp_s.loc[s])
+                    pct = _pct_diferencia(x, y)
+                    if pct is not None and pct <= pct_max:
+                        candidatos.append((list(grupo_a), [s], f"Diferencia {_fmt_ar(y - x)} ({_fmt_ar(pct)}%) - grupo"))
+        _aceptar(candidatos)
+
+    return elegidos
 
 
 def armar_resultados(
@@ -489,8 +816,13 @@ def tabla_revisar_comprobante(
     cols_arca = [f"{str(c).strip()}{suf_organismo}" for c in df_arca.columns]
     cols_sistema = [f"{str(c).strip()}{suf_sistema}" for c in df_sistema.columns]
     columnas = ["Comentario"] + cols_arca + [SEPARADOR] + cols_sistema
+    vacio_arca = [None] * len(df_arca.columns)
+    vacio_sistema = [None] * len(df_sistema.columns)
     filas = [
-        [comentario] + list(df_arca.loc[a]) + [None] + list(df_sistema.loc[s])
+        [comentario]
+        + (vacio_arca if a is None else list(df_arca.loc[a]))
+        + [None]
+        + (vacio_sistema if s is None else list(df_sistema.loc[s]))
         for a, s, comentario in revisar
     ]
     return pd.DataFrame(filas, columns=columnas)
