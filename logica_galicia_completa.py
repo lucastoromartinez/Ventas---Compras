@@ -1080,6 +1080,9 @@ def limpiar_proveedores(df_proveedores, match_mayor, match_mayor1,
     return fp
 
 
+DIAS_MASIVOS = 3   # cruce 7: días entre el asiento del mayor y la fecha de pago del lote
+
+
 def cruzar_proveedores_descarga(
     falta_extracto6,
     falta_mayor6,
@@ -1145,6 +1148,10 @@ def cruzar_proveedores_descarga(
     fechas_matcheadas  = set()
     match_idx_e        = []
     combos_agregar     = set()
+    # Fecha del débito del banco de cada renglón del mayor apareado con un pago masivo.
+    # Si el mayor registró el pago otro día que el lote (ERSA dic-26: mayor 17/12, lote y
+    # banco 18/12), el renglón se imputa al débito del día de pago, no al del asiento.
+    fecha_banco_de     = {}
 
     # Pre-computar candidatos fuzzy por nombre único de Tercero
     candidatos_por_tercero = {}
@@ -1176,14 +1183,31 @@ def cruzar_proveedores_descarga(
                 (fp_monto_neg[col_monto].apply(lambda m: abs(importe_e - m) <= tolerancia_importe))
             ]
 
+            fecha_banco = fecha_e
+            if fp_cand.empty and pd.notna(fecha_e):
+                # Sin pago masivo del mismo día: el del mismo beneficiario e importe con fecha
+                # de pago hasta DIAS_MASIVOS días antes o después (el más cercano).
+                cerca = fp_monto_neg[
+                    (fp_monto_neg[col_razon] == nombre_p) &
+                    (~fp_monto_neg.index.isin(idx_fp_usados)) &
+                    fp_monto_neg[col_fecha_pago].notna() &
+                    ((fp_monto_neg[col_fecha_pago] - fecha_e).abs() <= pd.Timedelta(days=DIAS_MASIVOS)) &
+                    (fp_monto_neg[col_monto].apply(lambda m: abs(importe_e - m) <= tolerancia_importe))
+                ]
+                if not cerca.empty:
+                    orden = (cerca[col_fecha_pago] - fecha_e).abs().sort_values(kind="stable")
+                    fp_cand = cerca.loc[orden.index]
+                    fecha_banco = fp_cand.iloc[0][col_fecha_pago]
+
             if not fp_cand.empty:
                 idx_fp = fp_cand.index[0]
                 idx_fp_usados.add(idx_fp)
                 usado_extracto.add(idx_e)
                 match_idx_e.append(idx_e)
-                fechas_matcheadas.add(fecha_e)
+                fecha_banco_de[idx_e] = fecha_banco
+                fechas_matcheadas.add(fecha_banco)
                 nombres_matcheados.add(nombre_p)
-                pares_matcheados.add((nombre_p, fecha_e))
+                pares_matcheados.add((nombre_p, fecha_banco))
                 break
 
     # ── Paso 2: matching por suma sobre remanentes ────────────────────────────
@@ -1252,7 +1276,7 @@ def cruzar_proveedores_descarga(
 
     suma_matcheada_por_fecha = {}
     for fecha in fechas_matcheadas:
-        idx_fecha = [i for i in match_idx_e if fe.loc[i, col_fecha_e] == fecha]
+        idx_fecha = [i for i in set(match_idx_e) if fecha_banco_de.get(i, fe.loc[i, col_fecha_e]) == fecha]
         suma_matcheada_por_fecha[fecha] = fe.loc[idx_fecha, col_importe_e].sum() if idx_fecha else 0
 
     filas_match_mayor = []
@@ -2467,6 +2491,37 @@ def _norm(texto) -> str:
     return re.sub(r"[^a-z0-9]", "", t)
 
 
+def _categoria_de_lo_anulado(r, may_cat):
+    """Un asiento cargado con fecha ya conciliada sin categoría que anula otro asiento del
+    mayor (mismo día, mismo tercero, importe opuesto; p. ej. ERSA: 'Devolución Pago' 87541
+    +13.082.987,81 del 01/08 anula 'Pago FC GASTOS BANCARIOS 07-2026' 85485) toma la categoría
+    del asiento anulado, para que en la CC se netee con lo que se volvió a cargar y con el
+    pendiente anterior de esa categoría y mes."""
+    if "conciliacion" not in r or may_cat is None or not len(may_cat):
+        return r
+    r = r.copy()
+    vacia = r["conciliacion"].astype(str).isin(["0", "nan", "None", ""])
+    if not vacia.any():
+        return r
+    m = may_cat.copy()
+    m["_as"] = pd.to_numeric(m["Asiento"], errors="coerce")
+    m["_imp"] = pd.to_numeric(m["Importe"], errors="coerce").round(2)
+    m["_ter"] = m["Tercero"].astype(str).str.strip().str.upper()
+    m["_cat"] = m["conciliacion"].astype(str)
+    m = m[~m["_cat"].isin(["0", "nan", "None", ""])]
+    for i in r.index[vacia]:
+        x = r.loc[i]
+        c = m[(m["Fecha"] == x["Fecha"]) & (m["_as"] != pd.to_numeric(x["Asiento"], errors="coerce"))
+              & ((m["_imp"] + round(float(x["Importe"]), 2)).abs() <= TOL_EXACTO)
+              & (m["_ter"] == str(x["Tercero"]).strip().upper())]
+        if len(c) == 1:
+            r.at[i, "conciliacion"] = c["_cat"].iloc[0]
+            # sin el comentario del anulado: el mes de la línea de la CC sale de la fecha de la
+            # anulación (el pendiente "GB 08-26" de ERSA incluía el pago del 01/08 de julio)
+            r.at[i, "Comentario"] = f"{x['Comentario']} (anula asiento {int(c['_as'].iloc[0])})"
+    return r
+
+
 def _categoria_desde_concepto(concepto) -> str:
     """Mapea el texto libre de la hoja CC a una categoría del cruce."""
     c = _norm(concepto)
@@ -3217,6 +3272,50 @@ class Apareo:
             if hallado:
                 self._cerrar([ia] + hallado, regla)
 
+    def combinacion_con_diferencia(self, mask_a, mask_b, regla, max_k=MAX_COMBINACION, max_dias=31,
+                                   tol_rel=TOL_RELATIVA_COMPROBANTE):
+        """Un renglón de A contra la suma de 2..k renglones de B del mismo tercero, cuando
+        difieren en menos de max(TOL_RESIDUAL, tol_rel) (ERSA nov-26: asiento 87680 Aguacorp
+        122.312,85 contra tres débitos de 40.770 = 122.310). Solo si la combinación es única.
+        Se cierran y la diferencia queda en una línea aparte (rid 'DC…')."""
+        for ia in self._pend(mask_a).assign(_abs=lambda d: d["importe"].abs()).sort_values("_abs", ascending=False).index:
+            if self.p.at[ia, "estado"] != "pendiente":
+                continue
+            a = self.p.loc[ia]
+            tol = max(TOL_RESIDUAL, abs(a["importe"]) * tol_rel)
+            cand = self._pend(mask_b)
+            cand = cand[(cand.index != ia) & (cand["lado"] != a["lado"])
+                        & (np.sign(cand["importe"]) == np.sign(a["importe"]))
+                        & (cand["importe"].abs() <= abs(a["importe"]) + tol)]
+            if max_dias is not None and pd.notna(a["fecha"]):
+                cand = cand[(cand["fecha"] - a["fecha"]).abs() <= pd.Timedelta(days=max_dias)]
+            if len(cand) < 2:
+                continue
+            sc = cand.apply(lambda b: self._score(a, b), axis=1)
+            cand = cand[sc >= SCORE_NOMBRE]
+            if len(cand) < 2 or len(cand) > 12:
+                continue
+            hallados = [list(c) for k in range(2, min(max_k, len(cand)) + 1)
+                        for c in itertools.combinations(cand.index, k)
+                        if abs(cand.loc[list(c), "importe"].sum() - a["importe"]) <= tol]
+            if len(hallados) != 1:
+                continue
+            grupo = [ia] + hallados[0]
+            g = self.p.loc[grupo]
+            dif = round(g.loc[g["lado"] == "E", "importe"].sum() - g.loc[g["lado"] == "M", "importe"].sum(), 2)
+            self._cerrar(grupo, regla)
+            if abs(dif) >= TOL_LINEA_DIFERENCIA:
+                m = g[g["lado"] == "M"].iloc[0]
+                self.p.loc[len(self.p)] = {
+                    **{c: None for c in self.p.columns},
+                    "lado": "E", "origen": "Diferencia de apareo", "fecha": m["fecha"],
+                    "categoria": m["categoria"], "concepto": f"Diferencia {m['nombre']}".strip(),
+                    "nombre": str(m.get("nombre") or ""),
+                    "detalle": (f"Banco {g.loc[g['lado'] == 'E', 'importe'].sum():,.2f} - mayor "
+                                f"{g.loc[g['lado'] == 'M', 'importe'].sum():,.2f} ({m.get('referencia') or ''})"),
+                    "referencia": str(m.get("referencia") or ""), "importe": dif,
+                    "rid": f"DC{ia}", "comprobante": "", "estado": "pendiente", "grupo": 0, "regla": ""}
+
     def par_mayor_vs_banco(self, mask_m, mask_e, mask_req, tol, regla, max_dias=3):
         """Un pendiente del banco contra la suma de DOS renglones del mayor de la misma
         fecha (±max_dias), de cualquier signo, con al menos uno tocado para atrás.
@@ -3705,6 +3804,7 @@ def correr_conciliacion_completa(archivo_mayor, archivo_extracto, archivo_concil
             r = r[r["Fecha"] < desde]
             identificado += r["Importe"].sum()
             if len(r):
+                r = _categoria_de_lo_anulado(r, may_cat)
                 partidas.append(pd.DataFrame({
                     "lado": "M", "origen": "Retroactivo", "fecha": r["Fecha"],
                     "categoria": r["conciliacion"].astype(str) if "conciliacion" in r else "0",
@@ -3884,6 +3984,8 @@ def correr_conciliacion_completa(archivo_mayor, archivo_extracto, archivo_concil
     # que así queda igual al pendiente del banco: se cierran los tres
     ap.par_mayor_vs_banco(ant_m | retro_m, ant_e, retro_m, TOL_CENTAVOS,
                           "Pendiente anterior corregido con asiento para atrás contra banco")
+    ap.combinacion_con_diferencia(retro_m, ant_e,
+                                  "Pendientes anteriores del mismo tercero registrados en un asiento con diferencia")
     # R2.b El cambio de saldo inicial sin identificar coincide con pendientes anteriores
     #      del banco (se registraron con fecha ya conciliada)
     # Un pendiente anterior del mayor y uno del banco por el mismo importe se compensan
@@ -3933,6 +4035,8 @@ def correr_conciliacion_completa(archivo_mayor, archivo_extracto, archivo_concil
     P = ap.p
     conc = P[P["estado"] == "conciliado"]
     dif_redondeo = conc.loc[conc["lado"] == "M", "importe"].sum() - conc.loc[conc["lado"] == "E", "importe"].sum()
+    # las diferencias que quedaron en una línea aparte (combinacion_con_diferencia) ya están en la CC
+    dif_redondeo += P.loc[P["rid"].astype(str).str.match(r"^DC\d+$"), "importe"].sum()
     control["dif_redondeo_apareo"] = dif_redondeo
 
     lineas_cc, detalle, dif_neteo = _armar_lineas_cc(P, hasta)
@@ -4016,17 +4120,57 @@ def _armar_lineas_cc(P, hasta):
     # Asientos cargados con fecha ya conciliada de categorías agrupadas (GB, Préstamo,
     # etc.): una línea por categoría y mes, como lo presenta el equipo (p. ej. "GB 07-26")
     retro_agr = resto[(resto["origen"] == "Retroactivo") & resto["categoria"].isin(CATEGORIAS_AGRUPADAS)]
-    # el mes sale del comentario ("GB 07-2026", "Pago GB 08-26"); si no tiene, de la fecha
-    mes_com = retro_agr["detalle"].astype(str).str.extract(r"(?<!\d)(0[1-9]|1[0-2])[-/](?:20)?(2\d)(?!\d)")
-    mes_ret = (mes_com[0] + "-" + mes_com[1]).where(mes_com[0].notna(), retro_agr["fecha"].dt.strftime("%m-%y"))
-    for (cat, mes), g in retro_agr.groupby([retro_agr["categoria"], mes_ret]):
-        total = g["importe"].sum()
-        if abs(total) < TOL_LINEA_DIFERENCIA:
+
+    def _mes(textos, fechas):
+        # el mes sale del texto ("GB 07-2026", "Pago GB 08-26", "Pago FC GB 0726"); si no tiene, de la fecha
+        mc = textos.astype(str).str.extract(r"(?<!\d)(0[1-9]|1[0-2])[-/]?(?:20)?(2\d)(?!\d)")
+        return (mc[0] + "-" + mc[1]).where(mc[0].notna(), pd.to_datetime(fechas).dt.strftime("%m-%y"))
+    mes_ret = _mes(retro_agr["detalle"], retro_agr["fecha"])
+    # Pendientes anteriores de la misma categoría y mes: se netean contra lo cargado para atrás
+    # y queda solo la diferencia, como en Hipotecario (ERSA nov-26: Prestamo 11-26 del banco
+    # 47.345.982,54 contra 15 asientos por 47.147.078,42 = 198.904,12)
+    pa_agr = resto[(resto["origen"] == "Pendiente anterior") & resto["categoria"].isin(CATEGORIAS_AGRUPADAS)]
+    mes_pa = _mes(pa_agr["concepto"], pa_agr["fecha"])
+    cat_ret, cat_pa = retro_agr["categoria"].copy(), pa_agr["categoria"].copy()
+
+    def _efecto(d):
+        return d.loc[d["lado"] == "E", "importe"].sum() - d.loc[d["lado"] == "M", "importe"].sum()
+    # GB y préstamo del mismo mes de lados opuestos van en una sola línea: el banco los factura
+    # juntos y el mayor los recarga separados (ERSA ago-26: se anuló 'Pago GB 08-2026' 14.055.416,61
+    # y se volvió a cargar como GB 1.153.470,30 + préstamo 12.804.166,11)
+    fusion = set()
+    for mes in set(mes_ret):
+        ef = [_efecto(pd.concat([retro_agr[(cat_ret == c) & (mes_ret == mes)], pa_agr[(cat_pa == c) & (mes_pa == mes)]]))
+              for c in ("Gastos Bancarios", "Prestamo")]
+        if ef[0] * ef[1] < 0:
+            fusion.add(mes)
+            cat_ret[(cat_ret == "Prestamo") & (mes_ret == mes)] = "Gastos Bancarios"
+            cat_pa[(cat_pa == "Prestamo") & (mes_pa == mes)] = "Gastos Bancarios"
+    usados = []
+    for (cat, mes), g in retro_agr.groupby([cat_ret, mes_ret]):
+        pa = pa_agr[(cat_pa == cat) & (mes_pa == mes) & ~pa_agr.index.isin(usados)]
+        usados += list(pa.index)
+        g2 = pd.concat([g, pa])
+        sm, se = g2.loc[g2["lado"] == "M", "importe"].sum(), g2.loc[g2["lado"] == "E", "importe"].sum()
+        efecto = se - sm
+        if abs(efecto) < TOL_LINEA_DIFERENCIA:
+            centavos_neteo.append(efecto)
             continue
-        etiqueta = f"{CATEGORIAS_AGRUPADAS[cat]} {mes} cargado con fecha ya conciliada"
-        agregar(_seccion("M", total), g["fecha"].max(), etiqueta, abs(total),
-                f"{len(g)} asientos: " + ", ".join(g["referencia"].astype(str).str.replace("Asiento ", "")), g, "Retroactivo")
-    resto = resto.drop(retro_agr.index)
+        rot = "GB y Prestamo" if (cat == "Gastos Bancarios" and mes in fusion) else CATEGORIAS_AGRUPADAS[cat]
+        asis = ", ".join(g["referencia"].astype(str).str.replace("Asiento ", ""))
+        gm = g["importe"].sum()
+        if len(pa):
+            sec = ("CRED_BANCO" if efecto > 0 else "DEB_BANCO") if abs(se) >= abs(sm) else \
+                ("SAL_MAYOR" if efecto > 0 else "ING_MAYOR")
+            etiqueta = f"{rot} {mes}"
+            obs = (f"Pendiente anterior {abs(pa['importe'].sum()):,.2f} neto de lo cargado con fecha ya "
+                   f"conciliada {abs(gm):,.2f} (asientos {asis})")
+        else:
+            sec = _seccion("M", gm)
+            etiqueta = f"{rot} {mes} cargado con fecha ya conciliada"
+            obs = f"{len(g)} asientos: {asis}"
+        agregar(sec, g["fecha"].max(), etiqueta, abs(efecto), obs, g2, "Retroactivo")
+    resto = resto.drop(list(retro_agr.index) + usados)
 
     for _, f in resto.sort_values(["origen", "fecha"]).iterrows():
         sec = _seccion(f["lado"], f["importe"])
