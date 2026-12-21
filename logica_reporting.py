@@ -242,11 +242,13 @@ def clasificar(renglon, sociedad, historial):
     por_ref = REFERENCIA_ECONOMICO.get(sociedad, {})
     if ref in por_ref:
         return por_ref[ref], "manual (referencia)", ""
-    if (cuenta, ref) in historial:
-        return historial[(cuenta, ref)], "historial del status", ""
+    # El manual por cuenta manda sobre el historial: si no, una imputación vieja
+    # del status (p. ej. "RRPP Enter" en 5180100001) se arrastra a las altas.
     manual = MANUAL_ECONOMICO.get(sociedad, {})
     if cuenta in manual:
         return manual[cuenta], "manual (cuenta)", ""
+    if (cuenta, ref) in historial:
+        return historial[(cuenta, ref)], "historial del status", ""
     if not cuenta:
         return PENDIENTE, "", "sin cuenta contrapartida"
     ambigua = CUENTAS_AMBIGUAS.get(sociedad, {}).get(cuenta)
