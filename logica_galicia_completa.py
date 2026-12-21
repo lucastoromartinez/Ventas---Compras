@@ -3667,7 +3667,11 @@ def correr_conciliacion_completa(archivo_mayor, archivo_extracto, archivo_concil
                 lin = lin.drop(index=repetidas)
             # Una fecha posterior al período que se concilia es un error de tipeo
             # (p. ej. EASA "Dif Sancor" 26/12/2026): esa línea es de arrastre, no del mes.
+            # También si es posterior al cierre de la conciliación anterior (ver Hipotecario 9dD dic-26).
+            hasta_cc_ant = ant.get("hasta")
             futura = lin["fecha_orig"].notna() & (lin["fecha_orig"] > hasta)
+            if hasta_cc_ant is not None and pd.notna(hasta_cc_ant):
+                futura = futura | (lin["fecha_orig"].notna() & (lin["fecha_orig"] > pd.Timestamp(hasta_cc_ant)))
             fechadas = lin[lin["fecha_orig"].notna() & ((lin["fecha_orig"] < desde) | futura)]
             sin_fecha = lin[lin["fecha_orig"].isna()]
             if misma_ventana and len(sin_fecha) and saldo_ref is not None and ant.get("diferencia") is not None:
@@ -3683,7 +3687,6 @@ def correr_conciliacion_completa(archivo_mayor, archivo_extracto, archivo_concil
                 arrastre = arrastre.assign(fecha=desde - timedelta(days=1))
                 lin = pd.concat([fechadas, arrastre])
             else:
-                futura = lin["fecha_orig"].notna() & (lin["fecha_orig"] > hasta)
                 lin = lin[(lin["fecha"] < desde) | futura].copy()
             lin["concepto"] = lin["concepto"].fillna("")
             pend_ant = lin

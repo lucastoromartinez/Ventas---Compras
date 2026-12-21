@@ -2245,7 +2245,14 @@ def correr_conciliacion_completa(archivo_mayor, archivo_extracto, archivo_concil
                         repetidas.append(i)
                 lin = lin.drop(index=repetidas)
             # Una fecha posterior al período es un error de tipeo: esa línea es de arrastre.
+            # También si es posterior al cierre de la conciliación anterior: una partida pendiente
+            # no puede tener fecha posterior a la CC en la que figura (9dD Hipotecario 30-11:
+            # "cono sur 17/12/2026" por 14.000, que al caer en el período de dic. no se arrastraba
+            # y dejaba 14.000 de diferencia "heredada").
+            hasta_cc_ant = ant.get("hasta")
             futura = lin["fecha_orig"].notna() & (lin["fecha_orig"] > hasta)
+            if hasta_cc_ant is not None and pd.notna(hasta_cc_ant):
+                futura = futura | (lin["fecha_orig"].notna() & (lin["fecha_orig"] > pd.Timestamp(hasta_cc_ant)))
             fechadas = lin[lin["fecha_orig"].notna() & ((lin["fecha_orig"] < desde) | futura)]
             sin_fecha = lin[lin["fecha_orig"].isna()]
             if misma_ventana and len(sin_fecha) and saldo_ref is not None and ant.get("diferencia") is not None:
