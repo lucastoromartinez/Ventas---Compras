@@ -999,6 +999,23 @@ def cruce3(
 # que se cancelan entre sí (mismo criterio que la fórmula de Excel)
 # ─────────────────────────────────────────────
 
+IMPORTE_MINIMO_FALTA_SISTEMA = 5.0  # $: menos que esto (en valor absoluto) no se reclama
+
+
+def quitar_importes_menores(
+    falta_sistema: pd.DataFrame,
+    minimo: float = IMPORTE_MINIMO_FALTA_SISTEMA,
+) -> pd.DataFrame:
+    """
+    Saca de falta_sistema los comprobantes con |Imp. Total_arca| < minimo
+    (incluye los que vienen en cero): no vale la pena buscarlos ni cargarlos.
+    """
+    if "Imp. Total_arca" not in falta_sistema.columns:
+        return falta_sistema
+    total = pd.to_numeric(falta_sistema["Imp. Total_arca"], errors="coerce").fillna(0.0)
+    return falta_sistema[total.abs() >= minimo].reset_index(drop=True)
+
+
 def netear_falta_sistema(
     falta_sistema: pd.DataFrame,
     tol_pesos: float = 1.0,
@@ -1689,6 +1706,7 @@ def correr_cruce(archivo_arca, archivo_sistema, tol_pesos: float = 1.0):
         revisar2, falta_arca2, falta_sistema2, tol_pesos=tol_pesos
     )
 
+    falta_sistema3 = quitar_importes_menores(falta_sistema3)
     falta_sistema_final = netear_falta_sistema(falta_sistema3, tol_pesos=tol_pesos)
 
     # Las diferencias de Gravado / Total con explicación automática salen
