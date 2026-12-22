@@ -1305,7 +1305,6 @@ def cruzar_proveedores_descarga(
     )
 
     usado_mayor = set(fm[mask_trf].index.tolist())
-    falta_mayor7_base = fm[~fm.index.isin(usado_mayor)].reset_index(drop=True)
 
     filas_nuevas  = []
     for nombre_p, fecha in combos_agregar:
@@ -1347,6 +1346,23 @@ def cruzar_proveedores_descarga(
             if col_importe_m        in fila: fila[col_importe_m]         = -abs(float(monto)) if monto else 0
             if col_conc_m           in fila: fila[col_conc_m]            = "Proveedores"
             filas_sin_match.append(fila)
+
+    # Lote del banco de un día en que ningún pago masivo se apareó con el mayor: si el detalle
+    # del archivo suma lo mismo que los débitos agrupados, el detalle los reemplaza (como en los
+    # días apareados). Si no suma igual, queda el débito agrupado y no se agrega el detalle.
+    # Antes quedaban los dos y el lote se contaba dos veces (EASA 18/12/2026: 2 débitos por
+    # 38.245.285,76 = 15 pagos masivos sin asiento, diferencia de -38,2 M en la CC).
+    lote_sin_match = fm[leyenda_limpia.str.contains("PROVEEDORES", na=False) & ~mask_trf
+                        & fm[col_importe_m].lt(0)]
+    for fecha, g in lote_sin_match.groupby(col_fecha_m):
+        det = [f for f in filas_sin_match if f[col_fecha_m] == fecha]
+        if not det:
+            continue
+        if abs(sum(f[col_importe_m] for f in det) - g[col_importe_m].sum()) <= tolerancia_importe:
+            usado_mayor.update(g.index)
+        else:
+            filas_sin_match = [f for f in filas_sin_match if f[col_fecha_m] != fecha]
+    falta_mayor7_base = fm[~fm.index.isin(usado_mayor)].reset_index(drop=True)
 
     todas_filas_nuevas = filas_nuevas + filas_sin_match
     if todas_filas_nuevas:
@@ -1666,10 +1682,9 @@ class _ApareoFaltantes:
         if len(cand) > 40:
             cand = cand.assign(_d=(cand["importe"] - objetivo).abs()).nsmallest(40, "_d")
         k_max = min(max_k, len(cand)) if len(cand) <= 20 else min(3, len(cand))
-        for k in range(1, k_max + 1):
-            for combo in itertools.combinations(cand.index, k):
-                if abs(cand.loc[list(combo), "importe"].sum() - objetivo) <= tol:
-                    return list(combo)
+        hallado = _primera_combinacion(cand["importe"], objetivo, tol, 1, k_max)
+        if hallado is not None:
+            return hallado
         if len(cand) and abs(cand["importe"].sum() - objetivo) <= tol:
             return list(cand.index)
         return None
@@ -2451,6 +2466,20 @@ TOL_CENTAVOS = 0.01   # igualdad de importes entre períodos
 TOL_CRUCE = 0.5       # misma tolerancia que usa el cruce
 MAX_COMBINACION = 4   # máximo de renglones que se combinan para igualar un importe
 
+
+def _primera_combinacion(importes, objetivo, tol, k_desde, k_hasta):
+    """Primera combinación (en el orden de itertools) de k_desde..k_hasta renglones cuya suma
+    iguala el objetivo con tolerancia. Suma floats de Python en vez de cand.loc[...].sum():
+    con k hasta 6 sobre 20 candidatos son ~60.000 combinaciones por renglón, y con pandas
+    tardaba varios segundos cada una (la app quedaba colgada)."""
+    pares = [(i, float(v)) for i, v in importes.items()]
+    objetivo = float(objetivo)
+    for k in range(k_desde, k_hasta + 1):
+        for combo in itertools.combinations(pares, k):
+            if abs(sum(v for _, v in combo) - objetivo) <= tol:
+                return [i for i, _ in combo]
+    return None
+
 CATEGORIAS_ACRED = ["Acred. Nave", "Acred. PY", "Acred. Rappi", "Acred. Prisma", "Acred. AmEx"]
 
 # Categorías que en la hoja CC se informan en una sola línea por período (neteando
@@ -3009,8 +3038,9 @@ def _abrir_lineas_agrupadas(lin, xls):
         if len(c) == n and abs(c["importe"].sum() - imp) <= TOL_CENTAVOS:
             elegidos = list(c.index)
         elif n < len(c) <= 25 and math.comb(len(c), n) <= 50000:
-            hall = [list(k) for k in itertools.combinations(c.index, n)
-                    if abs(c.loc[list(k), "importe"].sum() - imp) <= TOL_CENTAVOS]
+            pares = list(zip(c.index, c["importe"].astype(float)))
+            hall = [[j for j, _ in k] for k in itertools.combinations(pares, n)
+                    if abs(sum(v for _, v in k) - imp) <= TOL_CENTAVOS]
             if len(hall) == 1:
                 elegidos = hall[0]
         if elegidos is None:
@@ -3347,14 +3377,7 @@ class Apareo:
             if len(cand) > 40:
                 cand = cand.assign(_d=(cand["importe"] - a["importe"]).abs()).nsmallest(40, "_d")
             k_max = min(max_k, len(cand)) if len(cand) <= 20 else min(3, len(cand))
-            hallado = None
-            for k in range(2, k_max + 1):
-                for combo in itertools.combinations(cand.index, k):
-                    if abs(cand.loc[list(combo), "importe"].sum() - a["importe"]) <= tol:
-                        hallado = list(combo)
-                        break
-                if hallado:
-                    break
+            hallado = _primera_combinacion(cand["importe"], a["importe"], tol, 2, k_max)
             if hallado is None and abs(cand["importe"].sum() - a["importe"]) <= tol:
                 hallado = list(cand.index)
             if hallado:
@@ -3383,9 +3406,10 @@ class Apareo:
             cand = cand[sc >= SCORE_NOMBRE]
             if len(cand) < 2 or len(cand) > 12:
                 continue
+            v = cand["importe"].astype(float).to_dict()
             hallados = [list(c) for k in range(2, min(max_k, len(cand)) + 1)
                         for c in itertools.combinations(cand.index, k)
-                        if abs(cand.loc[list(c), "importe"].sum() - a["importe"]) <= tol]
+                        if abs(sum(v[j] for j in c) - a["importe"]) <= tol]
             if len(hallados) != 1:
                 continue
             grupo = [ia] + hallados[0]
@@ -3529,10 +3553,10 @@ class Apareo:
                         & (cand["importe"].abs() <= abs(a["importe"]) + tol)]
             if len(cand) < 2 or len(cand) > 40:
                 continue
-            soluciones = []
+            soluciones, v = [], cand["importe"].astype(float).to_dict()
             for k in range(2, min(max_k, len(cand)) + 1):
                 for combo in itertools.combinations(cand.index, k):
-                    if abs(cand.loc[list(combo), "importe"].sum() + a["importe"]) <= tol:
+                    if abs(sum(v[j] for j in combo) + a["importe"]) <= tol:
                         soluciones.append(list(combo))
                         if len(soluciones) > 1:
                             break
@@ -3554,13 +3578,7 @@ class Apareo:
                 continue
             if len(cand) > 40:
                 cand = cand.assign(_d=(cand["importe"] - objetivo).abs()).nsmallest(40, "_d")
-            hallado = None
-            for k in range(1, min(max_k, len(cand)) + 1):
-                for combo in itertools.combinations(cand.index, k):
-                    if abs(cand.loc[list(combo), "importe"].sum() - objetivo) <= tol:
-                        hallado = list(combo); break
-                if hallado:
-                    break
+            hallado = _primera_combinacion(cand["importe"], objetivo, tol, 1, min(max_k, len(cand)))
             if hallado:
                 self._cerrar(list(ga.index) + hallado, regla)
 
@@ -3592,9 +3610,10 @@ class Apareo:
                     ib = exactos.assign(_dd=(exactos["fecha"] - a["fecha"]).abs()).sort_values("_dd").index[0]
                     self._cerrar([ia, ib], regla)
                     continue
+                v = cand["importe"].astype(float).to_dict()
                 for k in range(2, min(max_k, len(cand)) + 1):
                     hallado = next((list(c) for c in itertools.combinations(cand.index, k)
-                                    if abs(cand.loc[list(c), "importe"].sum() + a["importe"]) <= tol), None)
+                                    if abs(sum(v[j] for j in c) + a["importe"]) <= tol), None)
                     if hallado:
                         self._cerrar([ia] + hallado, regla)
                         break
