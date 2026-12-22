@@ -259,6 +259,9 @@ def categorizar_extracto(df: pd.DataFrame, senas: bool = False) -> pd.DataFrame:
              | raw.str.contains(r"\bIVA\b", case=False, regex=True))
 
     tef = tiene("tefdatanet")
+    recibida = clave_sena | tiene("recibistetransfcashout", "creditocashout")
+    cuit = raw.str.extract(r"(?<!\d)([23]\d{10})(?!\d)")[0].fillna("")
+    cuit_persona, cuit_sociedad = cuit.str.startswith("2"), cuit.str.startswith("3")
     reglas = [
         # Acreditaciones de tarjetas y Debin: antes que el CUIT propio, porque en los Debin
         # recibidos figura el CUIT de la propia sociedad como beneficiaria
@@ -274,7 +277,11 @@ def categorizar_extracto(df: pd.DataFrame, senas: bool = False) -> pd.DataFrame:
         (propio | tiene("ctaprop"), "Transf. entre cuentas"),
         # Transferencias recibidas de terceros (RECIBISTE UNA TRANSFERENCIA, CASH OUT): el equipo
         # las concilia como cobranzas (9dD); antes salían como "Señas"
-        (clave_sena | tiene("recibistetransfcashout", "creditocashout"), COBRANZAS_SENAS if senas else "Cobranzas"),
+        # Por el CUIT del ordenante: 2x (persona, p. ej. 20/23/27) es una seña; 3x (sociedad)
+        # es un cobro. Sin CUIT, como antes.
+        (recibida & cuit_sociedad, "Cobranzas"),
+        (recibida & cuit_persona, COBRANZAS_SENAS if senas else "Señas"),
+        (recibida, COBRANZAS_SENAS if senas else "Cobranzas"),
         (tiene("prestamo") & tiene("cuota", "pago", "amortiz", "interes"), "Prestamo"),
         # Débitos automáticos: antes que gastos bancarios (la descripción del ente
         # puede traer "impuesto", "comisión", etc.)
