@@ -16,6 +16,7 @@ Entrada para la app: correr_conciliacion_galicia(archivo_mayor, archivo_extracto
 """
 
 import re
+import math
 import itertools
 from io import BytesIO
 from datetime import date, timedelta
@@ -2522,6 +2523,29 @@ def _categoria_de_lo_anulado(r, may_cat):
     return r
 
 
+def _marcar_duplicados(r, may_cat):
+    """Un asiento cargado con fecha ya conciliada igual a otro que ya estaba (misma fecha,
+    importe, tercero y serie) se marca como posible duplicado en el comentario, que es lo que
+    muestra la CC (9dD nov-26: 153215 +10.000.000 del 16/11 repite el 149332, ya conciliado
+    contra el rescate FIMA)."""
+    if may_cat is None or not len(may_cat) or not len(r):
+        return r
+    r = r.copy()
+    m = may_cat.copy()
+    m["_as"] = pd.to_numeric(m["Asiento"], errors="coerce")
+    m = m[~m["_as"].isin(pd.to_numeric(r["Asiento"], errors="coerce"))]
+    m["_imp"] = pd.to_numeric(m["Importe"], errors="coerce").round(2)
+    clave = lambda d, c: d[c].fillna("").astype(str).str.strip().str.upper() if c in d else pd.Series("", index=d.index)
+    m["_ter"], m["_ser"] = clave(m, "Tercero"), clave(m, "Serie")
+    ter, ser = clave(r, "Tercero"), clave(r, "Serie")
+    for i in r.index:
+        c = m[(m["Fecha"] == r.at[i, "Fecha"]) & ((m["_imp"] - round(float(r.at[i, "Importe"]), 2)).abs() <= TOL_EXACTO)
+              & (m["_ter"] == ter[i]) & (m["_ser"] == ser[i])]
+        if len(c) == 1:
+            r.at[i, "Comentario"] = f"{r.at[i, 'Comentario']} (posible duplicado del asiento {int(c['_as'].iloc[0])})"
+    return r
+
+
 def _categoria_desde_concepto(concepto) -> str:
     """Mapea el texto libre de la hoja CC a una categoría del cruce."""
     c = _norm(concepto)
@@ -2838,6 +2862,8 @@ def leer_conciliacion_anterior(archivo, cuenta=None, saldo_ext_inicio=None, sald
     # (banco: hoja "Faltante Mayor"; mayor: hoja "Faltante Extracto").
     if not lin.empty and snap is not None:
         lin = _completar_lineas_sin_dato(lin, xls)
+    if not lin.empty:
+        lin = _abrir_lineas_agrupadas(lin, xls)
 
     # Pendientes anteriores que esa corrida compensó contra asientos o movimientos de su
     # propio período (hoja "Cruces pend. anteriores"). Ya no figuran en su CC, pero si la
@@ -2934,6 +2960,68 @@ def _completar_lineas_sin_dato(lin, xls):
         if str(lin.at[i, "obs"]).strip() in ("", "nan", "None") and c["obs"] not in ("nan", ""):
             lin.at[i, "obs"] = c["obs"]
     return lin
+
+
+NO_ABRIR = {"Gastos Bancarios", "Propinas"}   # se cruzan siempre en bloque
+
+
+def _abrir_lineas_agrupadas(lin, xls):
+    """Las líneas de la CC anterior agrupadas por la app ("Echeq · 11 movimientos") se abren
+    en sus movimientos, tomados de la hoja Faltante Mayor (banco) o Faltante Extracto (mayor)
+    de esa misma conciliación: misma categoría, mismo signo, hasta la fecha de la línea y
+    cantidad y suma iguales. Sin esto, un asiento cargado para atrás por un solo echeq no se
+    puede cruzar contra el total (9dD nov-26: 11 echeqs por 20.566.698,22 y 7 asientos
+    retroactivos que pagaban 10 de ellos). Los hijos llevan fila 'N.k'; si al final siguen
+    todos pendientes, la CC los vuelve a juntar en una línea."""
+    agr = lin["obs"].astype(str).str.extract(r"^\s*(\d+)\s+movimientos\s*$")[0]
+    if agr.isna().all():
+        return lin
+    fuentes = {}
+    if "Faltante Mayor" in xls.sheet_names:
+        fm = pd.read_excel(xls, sheet_name="Faltante Mayor")
+        if {"fecha", "importe", "conciliacion"} <= set(fm.columns):
+            desc = fm.get("descripcion", pd.Series("", index=fm.index)).fillna("").astype(str).str.strip()
+            ley = fm.get("leyenda adicional1", pd.Series("", index=fm.index)).fillna("").astype(str).str.strip()
+            fuentes["E"] = pd.DataFrame({
+                "fecha": pd.to_datetime(fm["fecha"], errors="coerce"),
+                "importe": pd.to_numeric(fm["importe"], errors="coerce").round(2),
+                "cat": fm["conciliacion"].astype(str),
+                "obs": np.where(ley.isin(["", "nan", "0"]), desc, desc + " " + ley)})
+    if "Faltante Extracto" in xls.sheet_names:
+        fe = pd.read_excel(xls, sheet_name="Faltante Extracto")
+        if {"Fecha", "Importe", "conciliacion"} <= set(fe.columns):
+            fuentes["M"] = pd.DataFrame({
+                "fecha": pd.to_datetime(fe["Fecha"], errors="coerce"),
+                "importe": pd.to_numeric(fe["Importe"], errors="coerce").round(2),
+                "cat": fe["conciliacion"].astype(str),
+                "obs": fe.get("Tercero", fe.get("Comentario", pd.Series("", index=fe.index))).fillna("").astype(str)})
+    usados, filas = set(), []
+    for i, f in lin.iterrows():
+        n, src = agr.get(i), fuentes.get(f["lado"])
+        cat = _categoria_desde_concepto(f["concepto"])
+        if pd.isna(n) or src is None or cat in NO_ABRIR or cat == "0":
+            filas.append(f.to_dict()); continue
+        n, imp = int(n), round(float(f["importe"]), 2)
+        c = src[(src["cat"] == cat) & (np.sign(src["importe"]) == np.sign(imp)) & ~src.index.isin(usados)]
+        if pd.notna(f["fecha"]):
+            c = c[c["fecha"] <= f["fecha"]]
+        elegidos = None
+        if len(c) == n and abs(c["importe"].sum() - imp) <= TOL_CENTAVOS:
+            elegidos = list(c.index)
+        elif n < len(c) <= 25 and math.comb(len(c), n) <= 50000:
+            hall = [list(k) for k in itertools.combinations(c.index, n)
+                    if abs(c.loc[list(k), "importe"].sum() - imp) <= TOL_CENTAVOS]
+            if len(hall) == 1:
+                elegidos = hall[0]
+        if elegidos is None:
+            filas.append(f.to_dict()); continue
+        usados.update(elegidos)
+        for k, j in enumerate(elegidos, 1):
+            h = src.loc[j]
+            filas.append({**f.to_dict(), "fecha": h["fecha"], "importe": float(h["importe"]),
+                          "importe_hoja": abs(float(h["importe"])), "obs": h["obs"],
+                          "fila": f"{f['fila']}.{k}"})
+    return pd.DataFrame(filas)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -3804,7 +3892,7 @@ def correr_conciliacion_completa(archivo_mayor, archivo_extracto, archivo_concil
             r = r[r["Fecha"] < desde]
             identificado += r["Importe"].sum()
             if len(r):
-                r = _categoria_de_lo_anulado(r, may_cat)
+                r = _marcar_duplicados(_categoria_de_lo_anulado(r, may_cat), may_cat)
                 partidas.append(pd.DataFrame({
                     "lado": "M", "origen": "Retroactivo", "fecha": r["Fecha"],
                     "categoria": r["conciliacion"].astype(str) if "conciliacion" in r else "0",
@@ -3968,6 +4056,10 @@ def correr_conciliacion_completa(archivo_mayor, archivo_extracto, archivo_concil
     ap.uno_a_uno(ant_e, es_M & per, TOL_CRUCE, "Pendiente anterior registrado en el período")
     ap.combinacion(retro_m | (es_M & per), ant_e, TOL_CRUCE, "Pendientes anteriores registrados en un asiento", vinculo="categoria")
     ap.combinacion(ant_e, retro_m, TOL_CRUCE, "Pendiente anterior registrado en varios asientos", vinculo="ninguno")
+    # Un asiento para atrás sin categoría que paga varios pendientes del banco de esos días, al
+    # centavo (9dD nov-26: asiento 153267 del 02/11 por 6.512.400,74 = 5 echeqs del 02/11)
+    ap.combinacion(retro_m, ant_e, TOL_CENTAVOS, "Pendientes anteriores registrados en un asiento",
+                   vinculo="ninguno", max_dias=3, max_k=6)
     # mismo caso con más de 4 asientos (p. ej. ERSA: Plan Afip 31.799.512,86 = 5 cuotas del asiento 85998)
     ap.subconjunto_categoria(ant_e, retro_m, 0.05, "Pendiente anterior registrado en varios asientos",
                              max_dias=None, misma_categoria=False)
@@ -4077,6 +4169,11 @@ def correr_conciliacion_completa(archivo_mayor, archivo_extracto, archivo_concil
 # 6. LÍNEAS DE LA HOJA CC
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _hay_texto(v):
+    """False para vacío, None, NaN o el texto 'nan'/'None' (pandas 3 deja NaN en astype(str))."""
+    return not (v is None or (isinstance(v, float) and np.isnan(v)) or str(v).strip() in ("", "nan", "None"))
+
+
 def _armar_lineas_cc(P, hasta):
     pend = P[P["estado"] == "pendiente"].copy()
     lineas, det, centavos_neteo = [], [], []
@@ -4172,11 +4269,24 @@ def _armar_lineas_cc(P, hasta):
         agregar(sec, g["fecha"].max(), etiqueta, abs(efecto), obs, g2, "Retroactivo")
     resto = resto.drop(list(retro_agr.index) + usados)
 
+    # Línea agrupada de la CC anterior que se abrió en sus movimientos (rid 'P63.1', 'P63.2'...):
+    # si siguen todos pendientes, vuelve a ir en una sola línea, como venía
+    padre = resto["rid"].astype(str).str.extract(r"^(P.+)\.\d+$")[0].where(resto["origen"] == "Pendiente anterior")
+    if padre.notna().any():
+        todos = P["rid"].astype(str).str.extract(r"^(P.+)\.\d+$")[0].value_counts()
+        for pid, g in resto[padre.notna()].groupby(padre[padre.notna()]):
+            if len(g) < 2 or len(g) != todos.get(pid, 0):
+                continue
+            imp = g["importe"].sum()
+            agregar(_seccion(g["lado"].iloc[0], imp), g["fecha"].max(), g["concepto"].iloc[0], abs(imp),
+                    f"{len(g)} movimientos", g, "Pendiente anterior")
+            resto = resto.drop(g.index)
+
     for _, f in resto.sort_values(["origen", "fecha"]).iterrows():
         sec = _seccion(f["lado"], f["importe"])
         if f["origen"] == "Período":
             concepto = f["concepto"] if f["concepto"] not in ("0", "nan") else "Sin categoría"
-            obs = f["nombre"] if f["nombre"] not in ("nan", "", "None") else f["detalle"]
+            obs = f["nombre"] if _hay_texto(f["nombre"]) else f["detalle"]
         elif f["origen"] == "Pendiente anterior":
             concepto, obs = f["concepto"], (f["detalle"] if f["detalle"] not in ("nan", "None") else "")
         elif f["origen"] == "Borrado":
@@ -4186,10 +4296,10 @@ def _armar_lineas_cc(P, hasta):
             ref = str(f["referencia"]).replace("Asiento ", "")
             tipo = "Crédito" if sec == "CRED_BANCO" else "Débito"
             concepto = f"{tipo} del banco sin registrar (asiento {ref} borrado)"
-            obs = f["nombre"] if f["nombre"] not in ("nan", "", "None") else f["detalle"]
+            obs = f["nombre"] if _hay_texto(f["nombre"]) else f["detalle"]
         else:
             concepto = f"{f['concepto']} ({f['referencia']})" if f["referencia"] else f["concepto"]
-            obs = f["nombre"] if f["nombre"] not in ("nan", "", "None") else f["detalle"]
+            obs = f["nombre"] if _hay_texto(f["nombre"]) else f["detalle"]
         agregar(sec, f["fecha"], concepto, abs(f["importe"]), obs, pd.DataFrame([f]), f["origen"])
 
     lineas = pd.DataFrame(lineas)
