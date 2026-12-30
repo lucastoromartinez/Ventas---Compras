@@ -2431,15 +2431,6 @@ def extraer_nc_pendientes(df):
     return pd.DataFrame(filas, columns=["Fila"] + COLUMNAS_NC)
 
 
-def cruzar_nc_con_mayor(recaudacion, anio, mes_numero, ncs):
-    """Notas de crédito pendientes que se registraron en el Debe del mayor
-    durante el mes (por número o por período)."""
-    inicio = pd.Timestamp(anio, mes_numero, 1)
-    fin = pd.Timestamp(anio, mes_numero, calendar.monthrange(anio, mes_numero)[1])
-    return buscar_saldadas_despues_del_cierre(
-        asientos_de_gastos(recaudacion, desde=inicio, hasta=fin), ncs, columna="Debe")
-
-
 def filas_nc_para_bloque(ncs, anio, mes_numero):
     """Las notas de crédito con la forma de las facturas que van al bloque del
     mes: importe en negativo (el bloque invierte el signo, quedan en positivo)."""
@@ -2512,10 +2503,9 @@ def cobrar_reintegros_con_banco(reintegros, sin_liquidacion, advertencias=None):
     return quedan, sin_liq.drop(index=sorted(usados)).reset_index(drop=True)
 
 
-def hoja_notas_credito(ncs_nuevas, ncs_registradas, recaudacion_completa):
-    """Detalle para la hoja 'Notas de crédito': nuevas del mes y las
-    pendientes que se registraron en el mayor, con dónde está la factura
-    anulada."""
+def hoja_notas_credito(ncs_nuevas, ncs_registradas, recaudacion_completa, sin_nc=()):
+    """Detalle para la hoja 'Notas de crédito': las nuevas del mes que faltan
+    registrar, las que ya están en el mayor y las devoluciones sin NC."""
     gastos = asientos_de_gastos(recaudacion_completa)
     por_numero = {}
     for _, a in gastos[gastos["Haber"] > 0].iterrows():
@@ -2538,7 +2528,10 @@ def hoja_notas_credito(ncs_nuevas, ncs_registradas, recaudacion_completa):
         filas.append({"Nota de crédito": n["Nro Factura"], "Anula": None, "Periodo": n["Periodo"],
                       "Importe": n["Importe"], "Factura anulada en el mayor": None,
                       "Estado": f"Registrada en el mayor {pd.Timestamp(n['Fecha']):%d/%m/%Y} "
-                                f"asiento {n['Asiento']}"})
+                                f"asiento {_nro_asiento(n['Asiento'])}"})
+    for texto, importe in sin_nc:
+        filas.append({"Nota de crédito": texto, "Importe": importe,
+                      "Estado": "Devuelta en el mayor, falta la nota de crédito"})
     return pd.DataFrame(filas, columns=["Nota de crédito", "Anula", "Periodo", "Importe",
                                         "Factura anulada en el mayor", "Estado"])
 
@@ -2579,33 +2572,359 @@ def facturas_sin_liquidacion(facturas_mes, reemplazadas, anio, mes_numero):
     return facturas_mes.loc[sel, ["Nro Factura", "Periodo", "Importe"]].reset_index(drop=True)
 
 
-def preparar_notas_credito(pendientes, piezas, recaudacion_mes, anio, mes_numero, advertencias=None):
-    """(notas de crédito nuevas, notas pendientes registradas en el Debe del
-    mes, reintegros que se arrastran del cierre anterior)."""
+# Asientos con fecha de un mes ya cerrado que se cargaron después del cierre, y
+# devoluciones del Debe que sólo dicen 'Devolución Pago' (sin número ni período).
+
+TITULO_DEVOLUCIONES_SIN_NC = "Devoluciones registradas sin nota de crédito"
+PATRON_DEVOLUCION_SIN_NC = re.compile(
+    r'^Devoluci[oó]n sin NC \d{2}/\d{2}/\d{4} asiento (\S+)'
+    r'(?:\s+(Periodo \d{2}-\d{2}-\d{4} al \d{2}-\d{2}-\d{4}))?$', re.IGNORECASE)
+TOLERANCIA_SALDO_INICIAL = 1
+MAX_NC_COMBINACION = 12
+
+
+def _leer_mayor_anterior(archivo):
+    """Hoja 'Mayor' del Conciliacion.xlsx del mes anterior (None si no la trae)."""
+    datos = _leer_bytes(archivo)
+    hojas = pd.ExcelFile(_como_archivo(datos)).sheet_names
+    hoja = next((h for h in hojas if _normalizar(h) == "mayor"), None)
+    return None if hoja is None else pd.read_excel(_como_archivo(datos), sheet_name=hoja)
+
+
+def _nro_asiento(x):
+    try:
+        return str(int(float(x)))
+    except (TypeError, ValueError):
+        return str(x).strip()
+
+
+def _fechas_mayor(df):
+    col = next((c for c in df.columns if _normalizar(c) == 'fecha'), None) or \
+        _buscar_col(df, 'fecha', nombre_humano='Fecha')
+    return pd.to_datetime(df[col], errors='coerce', dayfirst=True)
+
+
+def asientos_retroactivos(recaudacion, mayor_anterior, anio, mes_numero):
+    """Asientos de gastos con fecha anterior al mes que no estaban en el mayor
+    con que se cerró el mes anterior. Si ese mayor no venía entero, sólo se
+    mira desde su primera fecha (de lo previo no se sabe qué tenía)."""
+    inicio = pd.Timestamp(anio, mes_numero, 1)
+    vacio = asientos_de_gastos(recaudacion, desde=pd.Timestamp.max)
+    if mayor_anterior is None or mayor_anterior.empty:
+        return vacio
+    desde = _fechas_mayor(mayor_anterior).min()
+    if pd.isna(desde):
+        return vacio
+    clave = lambda a: (_nro_asiento(a["Asiento"]), a["_fecha"], a["Debe"], a["Haber"])
+    conocidos = Counter(clave(a) for _, a in asientos_de_gastos(mayor_anterior).iterrows())
+    actuales = asientos_de_gastos(recaudacion, desde=desde, hasta=inicio - pd.Timedelta(days=1))
+    nuevos = []
+    for i, a in actuales.iterrows():
+        k = clave(a)
+        if conocidos[k] > 0:
+            conocidos[k] -= 1
+        else:
+            nuevos.append(i)
+    return actuales.loc[nuevos].reset_index(drop=True)
+
+
+def controlar_saldo_inicial(pendientes, recaudacion, retroactivos, anio, mes_numero, advertencias=None):
+    """Compara el saldo del cierre anterior con el que hoy tiene el mayor a esa
+    fecha. Si difieren, alguien cargó o cambió asientos de un mes cerrado."""
+    texto = _texto_col(pendientes).str.lower()
+    fila = next((i for i, t in texto.items() if t.startswith("saldo según mayor contable")), None)
+    cierre = pd.to_numeric(pendientes.iloc[fila, 3], errors="coerce") if fila is not None else None
+    col_saldo = _buscar_col(recaudacion, 'saldo', obligatoria=False)
+    if cierre is None or pd.isna(cierre) or col_saldo is None:
+        return None
+    previos = recaudacion.loc[~(_fechas_mayor(recaudacion) >= pd.Timestamp(anio, mes_numero, 1)), col_saldo]
+    previos = pd.to_numeric(previos, errors="coerce").dropna()
+    if previos.empty:
+        return None
+    diferencia = round(float(previos.iloc[-1]) - float(cierre), 2)
+    if abs(diferencia) <= TOLERANCIA_SALDO_INICIAL:
+        return diferencia
+    explicado = round(float(retroactivos["Debe"].sum() - retroactivos["Haber"].sum()), 2)
+    mensaje = (f"El mayor cambió después del cierre anterior: el saldo de cierre era {_fmt_ar(float(cierre))} "
+               f"y ahora es {_fmt_ar(float(previos.iloc[-1]))} (diferencia {_fmt_ar(diferencia)}).")
+    if len(retroactivos):
+        mensaje += " Asientos cargados después con fecha anterior: " + "; ".join(
+            f"{_nro_asiento(a['Asiento'])} del {a['_fecha']:%d/%m/%Y} «{a['Comentario']}» "
+            f"{_fmt_ar(a['Debe'] - a['Haber'])}" for _, a in retroactivos.iterrows()) + "."
+    resto = round(diferencia - explicado, 2)
+    if abs(resto) > TOLERANCIA_SALDO_INICIAL:
+        mensaje += (f" Quedan {_fmt_ar(resto)} sin ubicar: subí el mayor entero (sin 'Saldo anterior') "
+                    "para poder encontrarlos.")
+    _avisar(advertencias, mensaje)
+    return diferencia
+
+
+def _facturas_reemplazo_probables(ncs_usadas, falta, facturas):
+    """Refacturas del período que no tienen la NC de su original. Rappi
+    refactura todo el período en la misma proporción: si con esa proporción
+    cada NC tiene su refactura y las que sobran explican lo que falta, son
+    esas. Es una pista (se informa como 'probable'), no un cruce."""
+    fac = [(f["Nro Factura"], f["Importe"]) for _, f in facturas.iterrows()]
+    importes = [n for n in ncs_usadas if n > 0]
+    if not importes or falta <= 0:
+        return []
+    for _, base in fac:
+        r = base / importes[0]
+        if not 0.8 <= r <= 1:
+            continue
+        libres = list(fac)
+        for n in importes:
+            cand = [f for f in libres if abs(f[1] / n - r) <= 0.01]
+            if not cand:
+                break
+            libres.remove(min(cand, key=lambda f: abs(f[1] / n - r)))
+        else:
+            if libres and abs(sum(v for _, v in libres) / falta - r) <= 0.01:
+                return [nro for nro, _ in libres]
+    return []
+
+
+def cruzar_devoluciones_por_importe(debitos, creditos, ncs, facturas):
+    """Débitos sin número ni período contra las notas de crédito, por importe:
+      1. Qué asientos de su misma fecha anula el débito completo; por cada uno,
+         las NC de su período que suman ese importe.
+      2. Si no anula asientos enteros, las NC de un período que suman el débito.
+      3. Lo que queda: las NC libres del período se imputan al asiento anulado y
+         el faltante es una devolución sin nota de crédito. No se usan NC cuya
+         factura original sigue pendiente (todavía no estaba en el mayor).
+    Devuelve (registradas, sin_nc)."""
+    libres = ncs.reset_index(drop=True).copy()
+    libres["_clave"] = libres["Periodo"].apply(
+        lambda p: _clave_periodo_texto(p) if isinstance(p, str) and p else None)
+    anuladas = set(ncs["Anula"].dropna().apply(_clave_factura))
+    numeros_pend = facturas["Nro Factura"].apply(_clave_factura)
+    original_pendiente = libres["Anula"].apply(
+        lambda n: bool(n) and _clave_factura(n) in set(numeros_pend.dropna()))
+    usadas, registradas, parciales, sin_nc, usados_haber = set(), [], [], [], set()
+
+    def _usar(indices, debito, cruce):
+        for i in indices:
+            usadas.add(i)
+            registradas.append({
+                "Nro Factura": libres.at[i, "Nro Factura"], "Periodo": libres.at[i, "Periodo"],
+                "Importe": libres.at[i, "Importe"], "Fecha": debito["_fecha"],
+                "Asiento": debito["Asiento"], "Comentario": debito["Comentario"],
+                "Importe asiento": debito["Debe"], "Cruce": cruce})
+
+    def _exacta(objetivo, clave=None):
+        for k in [clave] if clave else sorted(libres["_clave"].dropna().unique()):
+            cand = libres[(libres["_clave"] == k) & ~libres.index.isin(usadas)]
+            tope = MAX_NC_COMBINACION if len(cand) <= 18 else 4
+            idx = _combinacion(cand["Importe"], round(objetivo, 2), TOLERANCIA_FACTURA, tope)
+            if idx:
+                return idx
+        return None
+
+    for _, d in debitos.iterrows():
+        mismos = creditos[(creditos["_fecha"] == d["_fecha"]) & ~creditos.index.isin(usados_haber)]
+        anulados = _combinacion(mismos["Haber"], d["Debe"], TOLERANCIA_FACTURA,
+                                8 if len(mismos) <= 18 else 4)
+        if anulados:
+            usados_haber |= set(anulados)
+            for j in anulados:
+                h = creditos.loc[j]
+                clave = _clave_periodo_texto(h["Comentario"])
+                idx = _exacta(h["Haber"], clave)
+                if idx:
+                    _usar(idx, d, f"Importe (anula el asiento {_nro_asiento(h['Asiento'])})")
+                else:
+                    parciales.append((d, h, clave))
+            continue
+        idx = _exacta(d["Debe"])
+        if idx:
+            _usar(idx, d, "Importe (notas de crédito del período)")
+        elif re.search(r'devoluci|nota de cr[eé]dito', d["Comentario"], re.IGNORECASE):
+            sin_nc.append({"Fecha": d["_fecha"], "Asiento": _nro_asiento(d["Asiento"]), "Anula asiento": None,
+                           "Periodo": None, "Importe": d["Debe"], "Probables": []})
+
+    for d, h, clave in parciales:
+        cand = libres[(libres["_clave"] == clave) & ~libres.index.isin(usadas) & ~original_pendiente] \
+            if clave else libres.iloc[0:0]
+        if round(cand["Importe"].sum(), 2) > h["Haber"]:
+            cand = cand.iloc[0:0]
+        falta = round(h["Haber"] - cand["Importe"].sum(), 2)
+        _usar(cand.index, d, f"Período (parte del asiento {_nro_asiento(h['Asiento'])})")
+        del_periodo = facturas[facturas["Periodo"].apply(
+            lambda p: isinstance(p, str) and _clave_periodo_texto(p) == clave)
+            & ~numeros_pend.isin(anuladas)] if clave else facturas.iloc[0:0]
+        m = re.search(r'(\d{2}-\d{2}-)(\d{4}) al (\d{2}-\d{2}-)', h["Comentario"])
+        sin_nc.append({
+            "Fecha": d["_fecha"], "Asiento": _nro_asiento(d["Asiento"]),
+            "Anula asiento": _nro_asiento(h["Asiento"]),
+            "Periodo": f"Periodo {m.group(1)}{m.group(2)} al {m.group(3)}{m.group(2)}" if m else None,
+            "Importe": falta,
+            "Probables": _facturas_reemplazo_probables(list(cand["Importe"]), falta, del_periodo)})
+    return pd.DataFrame(registradas, columns=COLUMNAS_SALDADAS), sin_nc
+
+
+def extraer_devoluciones_sin_nc(df):
+    """Líneas del bloque 'Devoluciones registradas sin nota de crédito'."""
+    monto = pd.to_numeric(df.iloc[:, 3], errors="coerce")
+    filas = []
+    for i, t in _texto_col(df).items():
+        m = PATRON_DEVOLUCION_SIN_NC.match(t)
+        if m and pd.notna(monto[i]):
+            filas.append({"Fila": i, "Concepto": t, "Asiento": m.group(1), "Periodo": m.group(2),
+                          "Importe": round(abs(float(monto[i])), 2)})
+    return pd.DataFrame(filas, columns=["Fila", "Concepto", "Asiento", "Periodo", "Importe"])
+
+
+def _texto_devolucion(s):
+    return (f"Devolución sin NC {s['Fecha']:%d/%m/%Y} asiento {s['Asiento']}"
+            + (f" {s['Periodo']}" if s["Periodo"] else ""))
+
+
+def escribir_devoluciones_sin_nc(df, sacar, nuevas):
+    """Actualiza el bloque (antes de 'Total Saldo del mes'): saca las filas
+    resueltas y agrega las nuevas en negativo, con la pista en la columna E."""
+    if not sacar and not nuevas:
+        return df
+    df = df.drop(index=list(sacar)).reset_index(drop=True)
+    lineas = _bloque(df, [_texto_devolucion(s) for s in nuevas], [-s["Importe"] for s in nuevas])
+    if df.shape[1] > COLUMNA_NOTA_SALDADA:
+        lineas.iloc[:, COLUMNA_NOTA_SALDADA] = [
+            "Probable: NC de las originales de " + ", ".join(s["Probables"]) if s["Probables"] else None
+            for s in nuevas]
+    texto = _texto_col(df)
+    titulo = next((i for i, t in texto.items() if t.lower() == TITULO_DEVOLUCIONES_SIN_NC.lower()), None)
+    if titulo is not None:
+        fin = titulo + 1
+        while fin < len(df) and PATRON_DEVOLUCION_SIN_NC.match(texto[fin]):
+            fin += 1
+        if fin == titulo + 1 and not nuevas:
+            return df.drop(index=titulo).reset_index(drop=True)
+        return pd.concat([df.iloc[:fin], lineas, df.iloc[fin:]], ignore_index=True)
+    if not nuevas:
+        return df
+    pos = next((i for i, t in texto.items() if t.lower().startswith("total saldo del mes")), len(df))
+    return pd.concat([df.iloc[:pos], _bloque(df, [TITULO_DEVOLUCIONES_SIN_NC], [None]), lineas,
+                      _fila_vacia(df, 2), df.iloc[pos:]], ignore_index=True)
+
+
+def preparar_notas_credito(pendientes, piezas, recaudacion_mes, anio, mes_numero, advertencias=None,
+                           mayor_anterior=None):
+    """Cruza las notas de crédito (pendientes y nuevas) contra el Debe del mes y
+    contra los asientos con fecha anterior cargados después del cierre. Devuelve
+    un dict: pendientes (sin las registradas y con las devoluciones sin NC),
+    nuevas (todas las del mes, para el reintegro), para_bloque (las nuevas que
+    no están en el mayor), registradas, reintegros y sin_nc."""
     ncs_nuevas = notas_credito_a_df(piezas.get('notas_credito'))
-    ya = set(extraer_nc_pendientes(pendientes)["Nro Factura"])
-    repetidas = ncs_nuevas["Nro Factura"].isin(ya)
+    ncs_ant = extraer_nc_pendientes(pendientes)
+    repetidas = ncs_nuevas["Nro Factura"].isin(set(ncs_ant["Nro Factura"]))
     if repetidas.any():
         _avisar(advertencias, "Notas de crédito que ya estaban en el pendientes (no se duplican): "
                               + ", ".join(ncs_nuevas.loc[repetidas, "Nro Factura"]) + ".")
         ncs_nuevas = ncs_nuevas[~repetidas].reset_index(drop=True)
-    registradas = cruzar_nc_con_mayor(recaudacion_mes, anio, mes_numero, extraer_nc_pendientes(pendientes))
+
+    retroactivos = asientos_retroactivos(recaudacion_mes, mayor_anterior, anio, mes_numero)
+    controlar_saldo_inicial(pendientes, recaudacion_mes, retroactivos, anio, mes_numero, advertencias)
+
+    # Devoluciones sin NC de cierres anteriores: se resuelven con las NC que
+    # llegan (ya están en el Debe, así que esas NC no van al bloque del mes).
+    partes, sacar = [], []
+    libres = ncs_nuevas
+    for _, linea in extraer_devoluciones_sin_nc(pendientes).iterrows():
+        cand = libres[libres["Periodo"] == linea["Periodo"]] if linea["Periodo"] else libres
+        idx = _combinacion(cand["Importe"], linea["Importe"], TOLERANCIA_FACTURA, 4)
+        if not idx:
+            continue
+        sacar.append(linea["Fila"])
+        partes.append(libres.loc[idx, ["Nro Factura", "Periodo", "Importe"]].assign(
+            Fecha=pd.to_datetime(linea["Concepto"].split()[3], dayfirst=True), Asiento=linea["Asiento"],
+            Comentario=linea["Concepto"], Cruce="Devolución sin NC de un cierre anterior",
+            **{"Importe asiento": linea["Importe"]})[COLUMNAS_SALDADAS])
+        libres = libres.drop(index=idx)
+        _avisar(advertencias, f"«{linea['Concepto']}» quedó respaldada por "
+                              + ", ".join(partes[-1]["Nro Factura"]) + ".")
+
+    todas = pd.concat([ncs_ant[COLUMNAS_NC], libres[COLUMNAS_NC]], ignore_index=True)
+    inicio = pd.Timestamp(anio, mes_numero, 1)
+    fin = pd.Timestamp(anio, mes_numero, calendar.monthrange(anio, mes_numero)[1])
+    del_mes = asientos_de_gastos(recaudacion_mes, desde=inicio, hasta=fin)
+    debitos = pd.concat([d for d in (retroactivos, del_mes) if len(d)] or [del_mes], ignore_index=True)
+    debitos = debitos[debitos["Debe"] > 0]
+    por_numero = buscar_saldadas_despues_del_cierre(debitos, todas, columna="Debe")
+    partes.append(por_numero)
+    debitos = debitos[~debitos["Asiento"].isin(set(por_numero["Asiento"]))]
+    creditos = asientos_de_gastos(recaudacion_mes)
+    por_importe, sin_nc = cruzar_devoluciones_por_importe(
+        debitos, creditos[creditos["Haber"] > 0],
+        todas[~todas["Nro Factura"].isin(set(por_numero["Nro Factura"]))],
+        extraer_facturas_pendientes(pendientes))
+    partes.append(por_importe)
+    registradas = pd.concat([p for p in partes if len(p)] or [por_numero], ignore_index=True)
+
     if len(registradas):
-        _avisar(advertencias, f"{len(registradas)} nota/s de crédito del pendientes se registraron en el "
-                              "mayor este mes y salen del cuadro.")
+        _avisar(advertencias, f"{len(registradas)} nota/s de crédito por {_fmt_ar(registradas['Importe'].sum())} "
+                              "ya están registradas en el mayor y no quedan pendientes.")
+    for s in sin_nc:
+        _avisar(advertencias, f"Falta la nota de crédito de {_fmt_ar(s['Importe'])}: {_texto_devolucion(s)}"
+                + (f" (anula el asiento {s['Anula asiento']})" if s["Anula asiento"] else "") + "."
+                + (" Probablemente sean las que anulan las originales de " + ", ".join(s["Probables"]) + "."
+                   if s["Probables"] else ""))
+
+    ya = set(registradas["Nro Factura"])
+    sacar += list(ncs_ant.loc[ncs_ant["Nro Factura"].isin(ya), "Fila"])
+    pendientes = escribir_devoluciones_sin_nc(pendientes, sacar, sin_nc)
+
     reintegros = [(r.Concepto, r.Importe) for r in extraer_reintegros_pendientes(pendientes).itertuples()]
     if reintegros:
         _avisar(advertencias, f"Siguen sin cobrar {len(reintegros)} reintegro/s de Rappi de cierres "
                               f"anteriores por {_fmt_ar(-sum(m for _, m in reintegros))}.")
-    return ncs_nuevas, registradas, reintegros
+    return {"pendientes": pendientes, "nuevas": ncs_nuevas,
+            "para_bloque": ncs_nuevas[~ncs_nuevas["Nro Factura"].isin(ya)].reset_index(drop=True),
+            "registradas": registradas, "reintegros": reintegros,
+            "sin_nc": [(r.Concepto, r.Importe) for r in extraer_devoluciones_sin_nc(pendientes).itertuples()]}
 
 
-def resumen_notas_credito(ncs_nuevas, ncs_registradas, refacturacion, reintegros):
+TOPE_DIFERENCIA_CENTAVOS = 100
+
+
+def avisar_posibles_duplicados(recaudacion, anio, mes_numero, advertencias=None):
+    """Avisa los asientos del mes con igual período e importe en el Haber: pueden
+    ser la misma factura registrada dos veces. No cambia nada del cruce. Si
+    tienen números de factura distintos son facturas distintas."""
+    gastos = asientos_de_gastos(recaudacion, desde=pd.Timestamp(anio, mes_numero, 1))
+    gastos = gastos[gastos["Haber"] > 0]
+    grupos = {}
+    for _, a in gastos.iterrows():
+        clave = _clave_periodo_texto(a["Comentario"])
+        if clave:
+            grupos.setdefault((clave, a["Haber"]), []).append(a)
+    pares = []
+    for (clave, importe), filas in grupos.items():
+        numeros = [_clave_factura(a["Su factura"]) for a in filas if pd.notna(a["Su factura"])]
+        asientos = list(dict.fromkeys(_nro_asiento(a["Asiento"]) for a in filas))
+        if len(asientos) < 2 or (len(numeros) == len(filas) and len(set(numeros)) == len(numeros)):
+            continue
+        pares.append((f"asientos {' y '.join(asientos)}, período {clave[:2]}/{clave[2:4]} al "
+                      f"{clave[5:7]}/{clave[7:9]}, {_fmt_ar(importe)}", importe * (len(asientos) - 1)))
+    if pares:
+        _avisar(advertencias, f"Posibles facturas duplicadas en el mayor por {_fmt_ar(sum(m for _, m in pares))}, "
+                              "revisar con Contabilidad: " + "; ".join(texto for texto, _ in pares) + ".")
+    return pares
+
+
+def avisar_diferencia_final(diferencia, advertencias=None):
+    """La 'Diferencia de centavo' absorbe lo que nadie explicó: si no son
+    centavos, la conciliación no está cerrada."""
+    if diferencia is not None and pd.notna(diferencia) and abs(diferencia) > TOPE_DIFERENCIA_CENTAVOS:
+        _avisar(advertencias, f"La conciliación no cierra: quedan {_fmt_ar(float(diferencia))} sin explicar en "
+                              "'Diferencia de centavo'.")
+
+
+def resumen_notas_credito(ncs_nuevas, ncs_registradas, refacturacion, reintegros, sin_nc=()):
     return {
         'nuevas': len(ncs_nuevas), 'total_nuevas': round(float(ncs_nuevas["Importe"].sum()), 2),
         'registradas': len(ncs_registradas),
         'refacturacion': round(float(refacturacion["Importe"].abs().sum()), 2) if len(refacturacion) else 0.0,
         'reintegros': [(t, round(-m, 2)) for t, m in reintegros],
+        'sin_nc': list(sin_nc),
     }
 
 
@@ -2626,6 +2945,7 @@ def _es_titulo(texto):
     return t.startswith((
         "gastos faltan registrar",
         "acreditaciones de",
+        "devoluciones registradas sin nota",
         "total saldo del mes",
         "saldo acreditar",
         "diferencia de venta y extracto",
@@ -2781,13 +3101,10 @@ def correr_conciliacion_rappi_easa(archivos_liq, archivos_pdf, archivo_hio_docum
     # Notas de crédito: las de cierres anteriores que se registraron en el Debe
     # del mes salen del pendientes; las nuevas van al bloque del mes. Los
     # reintegros a cobrar se arrastran.
-    ncs_nuevas, ncs_registradas, reintegros = preparar_notas_credito(
-        pendientes_mes_anterior, piezas, df_recaudacion, anio, mes, advertencias)
-    if len(ncs_registradas):
-        ncs_ant = extraer_nc_pendientes(pendientes_mes_anterior)
-        pendientes_mes_anterior = pendientes_mes_anterior.drop(
-            index=ncs_ant.loc[ncs_ant["Nro Factura"].isin(ncs_registradas["Nro Factura"]), "Fila"]
-        ).reset_index(drop=True)
+    nc = preparar_notas_credito(pendientes_mes_anterior, piezas, df_recaudacion, anio, mes,
+                                advertencias, _leer_mayor_anterior(archivo_pendientes))
+    pendientes_mes_anterior, ncs_nuevas = nc["pendientes"], nc["nuevas"]
+    ncs_registradas, reintegros = nc["registradas"], nc["reintegros"]
 
     facturas_periodo_actual = extraer_facturas_cuadro_conceptos(cuadro_conceptos)
 
@@ -2836,7 +3153,7 @@ def correr_conciliacion_rappi_easa(archivos_liq, archivos_pdf, archivo_hio_docum
         pendientes_mes_anterior, facturas_pendientes, match_facturas_pendientes)
     pendientes = agregar_seccion_mes(
         pendientes, conceptos_mes_actual,
-        pd.concat([falta_facturas_periodo_actual, filas_nc_para_bloque(ncs_nuevas, anio, mes)],
+        pd.concat([falta_facturas_periodo_actual, filas_nc_para_bloque(nc["para_bloque"], anio, mes)],
                   ignore_index=True),
         anio=anio, mes_numero=mes, advertencias=advertencias,
         acreditaciones_negativas=acreditaciones_negativas)
@@ -2883,6 +3200,8 @@ def correr_conciliacion_rappi_easa(archivos_liq, archivos_pdf, archivo_hio_docum
         pendientes, total_dean, total_hio, anio=anio, mes_numero=mes, advertencias=advertencias)
     conciliacion, resumen_saldo = actualizar_saldo_mayor(
         pendientes, df_recaudacion, venta_dean, venta_hio, anio, mes, advertencias)
+    avisar_posibles_duplicados(df_recaudacion, anio, mes, advertencias)
+    avisar_diferencia_final(resumen_saldo.get('diferencia_centavos'), advertencias)
 
     # La fecha que encabeza el bloque pasa a ser el cierre de este mes, y el
     # bloque nuevo se escribe a continuación del histórico (como el cuadro manual).
@@ -2912,7 +3231,7 @@ def correr_conciliacion_rappi_easa(archivos_liq, archivos_pdf, archivo_hio_docum
         cuadro_conceptos=cuadro_conceptos_con_arrastre(cuadro_conceptos, liqs_siguen_sin_factura),
         cruce_banco=None if cruce_banco is None else cruce_banco["detalle"],
         saldadas=saldadas,
-        notas_credito=hoja_notas_credito(ncs_nuevas, ncs_registradas, df_recaudacion_completo))
+        notas_credito=hoja_notas_credito(nc["para_bloque"], ncs_registradas, df_recaudacion_completo, nc["sin_nc"]))
 
     zip_buf = io.BytesIO()
     with zipfile.ZipFile(zip_buf, 'w', zipfile.ZIP_DEFLATED) as zf:
@@ -2945,7 +3264,8 @@ def correr_conciliacion_rappi_easa(archivos_liq, archivos_pdf, archivo_hio_docum
         'acred_mes_siguiente': len(acred_pendientes_mes_siguiente),
         'acred_banco': resumen_acred.get('banco'),
         'acred_sin_liquidacion': len(sin_liquidacion),
-        'notas_credito': resumen_notas_credito(ncs_nuevas, ncs_registradas, refacturacion, reintegros),
+        'notas_credito': resumen_notas_credito(ncs_nuevas, ncs_registradas, refacturacion, reintegros,
+                                               nc["sin_nc"]),
         'saldadas_despues': [
             (s["Nro Factura"], s["Importe"],
              pd.Timestamp(s["Fecha"]).strftime("%d/%m/%Y") if pd.notna(s["Fecha"]) else "")

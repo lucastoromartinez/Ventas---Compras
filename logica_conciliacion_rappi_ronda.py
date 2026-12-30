@@ -111,10 +111,14 @@ from logica_conciliacion_rappi import (
     anotar_saldadas,
     # Notas de crédito, reintegros y reemplazo en bloques de meses anteriores
     TITULO_REINTEGROS,
+    TITULO_DEVOLUCIONES_SIN_NC,
     HOJA_NOTAS_CREDITO,
     extraer_nc_pendientes,
     filas_nc_para_bloque,
     preparar_notas_credito,
+    _leer_mayor_anterior,
+    avisar_posibles_duplicados,
+    avisar_diferencia_final,
     reintegro_del_mes,
     cobrar_reintegros_con_banco,
     hoja_notas_credito,
@@ -1146,7 +1150,7 @@ def _es_titulo(texto):
     if re.match(rf"^({'|'.join(m.lower() for m in MESES_ES[1:])})(\s+\d{{4}})?$", t):
         return True
     return t.startswith(("gastos faltan registrar", "acreditaciones", "total saldo del mes",
-                         "diferencia de venta y extracto", "gastos no pertenecientes"))
+                         TITULO_DEVOLUCIONES_SIN_NC.lower(), "diferencia de venta y extracto", "gastos no pertenecientes"))
 
 
 def exportar_conciliacion(pendientes, hojas_datos):
@@ -1283,10 +1287,10 @@ def correr_conciliacion_rappi_ronda(archivos_liq, archivos_pdf, archivo_recaudac
     # Notas de crédito: las del pendientes que se registraron en el Debe del mes
     # salen; las nuevas van al bloque del mes. Reintegro del mes = notas de
     # crédito − facturas atrasadas que ninguna liquidación descontó.
-    ncs_nuevas, ncs_registradas, reintegros = preparar_notas_credito(
-        pendientes, piezas, recaudacion, anio, mes, avisos)
-    ncs_ant = extraer_nc_pendientes(pendientes)
-    filas_nc_registradas = set(ncs_ant.loc[ncs_ant["Nro Factura"].isin(ncs_registradas["Nro Factura"]), "Fila"])
+    nc = preparar_notas_credito(pendientes, piezas, recaudacion, anio, mes, avisos,
+                                _leer_mayor_anterior(archivo_pendientes_mes_anterior))
+    pendientes, ncs_nuevas = nc["pendientes"], nc["nuevas"]
+    ncs_registradas, reintegros = nc["registradas"], nc["reintegros"]
     refacturacion = atrasadas[["Nro Factura", "Periodo", "Importe"]]
     reintegro = reintegro_del_mes(ncs_nuevas, refacturacion, anio, mes)
     if reintegro:
@@ -1311,7 +1315,7 @@ def correr_conciliacion_rappi_ronda(archivos_liq, archivos_pdf, archivo_recaudac
             **{"Fecha de Pago": pd.Timestamp(anio, mes, calendar.monthrange(anio, mes)[1])})],
             ignore_index=True)
     falta_pend = falta_pend.drop(index=pagadas)
-    filas_a_sacar = (set(facturas_pend["Fila"]) - set(falta_pend["Fila"])) | filas_nc_registradas
+    filas_a_sacar = (set(facturas_pend["Fila"]) - set(falta_pend["Fila"]))
 
     # Acreditaciones
     acred_ant = extraer_acreditaciones_pendientes(pendientes)
@@ -1353,7 +1357,7 @@ def correr_conciliacion_rappi_ronda(archivos_liq, archivos_pdf, archivo_recaudac
     acred["reintegros"] = reintegros
     pendientes_nuevo = armar_pendientes(
         pendientes, anio, mes, filas_a_sacar, sobrantes, conceptos,
-        pd.concat([falta_mes, filas_nc_para_bloque(ncs_nuevas, anio, mes)], ignore_index=True), acred,
+        pd.concat([falta_mes, filas_nc_para_bloque(nc["para_bloque"], anio, mes)], ignore_index=True), acred,
         ventas_sistema=[("HIO", hio["venta_sistema"]), ("Atalaya", atalaya["venta_sistema"])],
         diferencias_venta=[
             ("Diferencia en Venta Atalaya", atalaya["diferencia"]),
@@ -1362,6 +1366,11 @@ def correr_conciliacion_rappi_ronda(archivos_liq, archivos_pdf, archivo_recaudac
         recaudacion=recaudacion,
         avisos=avisos,
     )
+
+    avisar_posibles_duplicados(recaudacion, anio, mes, avisos)
+    centavos = pendientes_nuevo[_texto(pendientes_nuevo).str.lower().str.startswith("diferencia de centavo")]
+    if len(centavos):
+        avisar_diferencia_final(pd.to_numeric(centavos.iloc[-1, 3], errors="coerce"), avisos)
 
     # Informativo: facturas que quedan pendientes y ya aparecen en el mayor
     # después del cierre.
@@ -1376,7 +1385,7 @@ def correr_conciliacion_rappi_ronda(archivos_liq, archivos_pdf, archivo_recaudac
         _avisar(avisos, f"{len(saldadas)} factura/s pendiente/s ya aparecen registradas en el mayor "
                         f"después del cierre (ver columna E y la hoja '{HOJA_SALDADAS}').")
 
-    hoja_nc = hoja_notas_credito(ncs_nuevas, ncs_registradas, recaudacion_completa)
+    hoja_nc = hoja_notas_credito(nc["para_bloque"], ncs_registradas, recaudacion_completa, nc["sin_nc"])
     hojas = [
         ("Mayor", recaudacion),
         # El mes siguiente la lee para reemplazar los conceptos de las
@@ -1428,7 +1437,8 @@ def correr_conciliacion_rappi_ronda(archivos_liq, archivos_pdf, archivo_recaudac
         "facturas_pendientes": {"match": len(match_pend) + len(pagadas), "falta": len(falta_pend),
                                 "diferencias": len(dif_pend)},
         "facturas_saldadas_no_cruzadas": sobrantes,
-        "notas_credito": resumen_notas_credito(ncs_nuevas, ncs_registradas, refacturacion, reintegros),
+        "notas_credito": resumen_notas_credito(ncs_nuevas, ncs_registradas, refacturacion, reintegros,
+                                               nc["sin_nc"]),
         "saldadas_despues": [
             (s["Nro Factura"], s["Importe"],
              pd.Timestamp(s["Fecha"]).strftime("%d/%m/%Y") if pd.notna(s["Fecha"]) else "")

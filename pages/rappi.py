@@ -370,7 +370,7 @@ with tab_conciliacion:
             """, unsafe_allow_html=True)
 
             if c.get('notas_credito') and (c['notas_credito']['nuevas'] or c['notas_credito']['reintegros']
-                                               or c['notas_credito']['registradas']):
+                                               or c['notas_credito']['registradas'] or c['notas_credito']['sin_nc']):
                 nc = c['notas_credito']
                 detalle = (f'<div class="liq-detail">Notas de crédito nuevas: {nc["nuevas"]} por {_pesos(nc["total_nuevas"])}'
                            f' &nbsp;|&nbsp; Refacturación sin liquidación: {_pesos(nc["refacturacion"])}'
@@ -378,6 +378,10 @@ with tab_conciliacion:
                 detalle += "".join(
                     f'<div class="liq-detail">{texto} &nbsp;—&nbsp; {_pesos(monto)}</div>'
                     for texto, monto in nc['reintegros']
+                )
+                detalle += "".join(
+                    f'<div class="liq-detail">Falta la nota de crédito: {texto} &nbsp;—&nbsp; {_pesos(monto)}</div>'
+                    for texto, monto in nc['sin_nc']
                 )
                 st.markdown(
                     f'<div class="liq-card warn"><div class="liq-id">Notas de crédito y reintegros a cobrar a Rappi</div>{detalle}</div>',
@@ -587,7 +591,7 @@ with tab_conciliacion:
                 )
 
             if s.get('notas_credito') and (s['notas_credito']['nuevas'] or s['notas_credito']['reintegros']
-                                               or s['notas_credito']['registradas']):
+                                               or s['notas_credito']['registradas'] or s['notas_credito']['sin_nc']):
                 nc = s['notas_credito']
                 detalle = (f'<div class="liq-detail">Notas de crédito nuevas: {nc["nuevas"]} por {_pesos_ronda(nc["total_nuevas"])}'
                            f' &nbsp;|&nbsp; Refacturación sin liquidación: {_pesos_ronda(nc["refacturacion"])}'
@@ -595,6 +599,10 @@ with tab_conciliacion:
                 detalle += "".join(
                     f'<div class="liq-detail">{texto} &nbsp;—&nbsp; {_pesos_ronda(monto)}</div>'
                     for texto, monto in nc['reintegros']
+                )
+                detalle += "".join(
+                    f'<div class="liq-detail">Falta la nota de crédito: {texto} &nbsp;—&nbsp; {_pesos_ronda(monto)}</div>'
+                    for texto, monto in nc['sin_nc']
                 )
                 st.markdown(
                     f'<div class="liq-card warn"><div class="liq-id">Notas de crédito y reintegros a cobrar a Rappi</div>{detalle}</div>',
