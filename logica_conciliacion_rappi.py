@@ -2489,6 +2489,14 @@ def cobrar_reintegros_con_banco(reintegros, sin_liquidacion, advertencias=None):
     if not reintegros or sin_liquidacion is None or sin_liquidacion.empty:
         return reintegros, sin_liquidacion
     sin_liq = sin_liquidacion.reset_index(drop=True)
+    # Con cobros parciales anotados en positivo, Rappi paga el neto.
+    neto = round(sum(m for _, m in reintegros), 2)
+    if neto < 0 and any(m > 0 for _, m in reintegros):
+        cand = sin_liq[(sin_liq["Importe"].abs() + neto).abs() <= TOLERANCIA_ACREDITACION]
+        if len(cand):
+            _avisar(advertencias, f"Reintegros cobrados por el neto de {_fmt_ar(-neto)} con "
+                                  f"«{sin_liq.at[cand.index[0], 'Concepto']}».")
+            return [], sin_liq.drop(index=cand.index[0]).reset_index(drop=True)
     usados, quedan = set(), []
     for texto, importe in reintegros:
         objetivo = round(abs(importe), 2)

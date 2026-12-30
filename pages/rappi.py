@@ -498,6 +498,13 @@ with tab_conciliacion:
         )
         st.markdown('<div class="liq-detail" style="margin-top:-0.4rem;margin-bottom:0.6rem">Si se carga, cada liquidación se cruza con su transferencia y lo que no corresponde a ninguna liquidación queda como Acreditación Rappi sin liquidación. Sin el extracto, las acreditaciones se cruzan contra el total del mayor.</div>', unsafe_allow_html=True)
 
+        st.markdown('<div class="upload-label">Liquidaciones de meses anteriores (Excel — opcional)</div>', unsafe_allow_html=True)
+        ronda_liq_ant = st.file_uploader(
+            "ronda_liq_ant", type=["xlsx", "xls"], accept_multiple_files=True,
+            label_visibility="collapsed", key="conc_ronda_liquidaciones_anteriores"
+        )
+        st.markdown('<div class="liq-detail" style="margin-top:-0.4rem;margin-bottom:0.6rem">Sirven para reconocer, entre las Acreditaciones Rappi sin liquidación, las percepciones de IIBB que Rappi devolvió. No entran a la conciliación del mes.</div>', unsafe_allow_html=True)
+
         st.markdown("<hr class='divider'>", unsafe_allow_html=True)
 
         faltantes_ronda = [
@@ -527,7 +534,7 @@ with tab_conciliacion:
                     zip_buf, stats, _ = correr_conciliacion_rappi_ronda(
                         ronda_liq, ronda_pdf, ronda_recaudacion,
                         ronda_hio_doc, ronda_hio_met, ronda_atalaya, ronda_pendientes,
-                        archivo_banco=ronda_banco
+                        archivo_banco=ronda_banco, archivos_liq_anteriores=ronda_liq_ant
                     )
                     st.session_state["resultado_conciliacion_ronda"] = {"zip": zip_buf, "stats": stats}
                 except Exception as e:
@@ -596,6 +603,15 @@ with tab_conciliacion:
                 )
                 st.markdown(
                     f'<div class="liq-card warn"><div class="liq-id">Posible duplicación factura</div>{detalle}</div>',
+                    unsafe_allow_html=True
+                )
+            if s["percepciones_devueltas"]:
+                detalle = "".join(
+                    f'<div class="liq-detail">{texto} &nbsp;—&nbsp; {_pesos_ronda(monto)}</div>'
+                    for texto, monto in s["percepciones_devueltas"]
+                )
+                st.markdown(
+                    f'<div class="liq-card"><div class="liq-id">Percepciones de IIBB devueltas por Rappi</div>{detalle}</div>',
                     unsafe_allow_html=True
                 )
 

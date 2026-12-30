@@ -103,6 +103,7 @@ from logica_conciliacion_rappi import (
     _reemplazar_en_bloque,
     # Extracto bancario (opcional)
     TITULO_SIN_LIQUIDACION,
+    PATRON_SIN_LIQUIDACION,
     leer_movimientos_banco_rappi,
     extraer_sin_liquidacion_pendientes,
     cruzar_liquidaciones_con_banco,
@@ -297,6 +298,135 @@ def importar_liquidaciones_ronda(archivos_liq):
         dfs.append(det)
     df_venta_rappi = pd.concat(dfs, ignore_index=True) if dfs else pd.DataFrame()
     return pd.DataFrame(info), df_venta_rappi
+
+
+# ─────────────────────────────────────────────
+# PERCEPCIONES DE IIBB DEVUELTAS
+# ─────────────────────────────────────────────
+# Rappi devolvió por transferencia, sin liquidación, percepciones de IIBB que
+# había descontado: una por grupo de tiendas, por la suma de varias semanas seguidas
+# (30/09/2026: 'Percepcion' + 'Percepción Campañas' del 17/08 al 13/09).
+
+CONCEPTOS_PERCEPCION_IIBB = ("percepcion", "percepción campañas")
+CONCEPTO_BONIF_PERCEPCION = "descuento por inversión de rappi a aplicar sobre la percepción de ba dar"
+TOL_PERCEPCIONES = 0.05
+
+
+def leer_percepciones_liquidaciones(archivos):
+    """Percepción de IIBB descontada por grupo de tiendas y período, de las hojas
+    'Resumen' y 'Detalle'. Una liquidación puede juntar varias tiendas (Nacha y
+    Paolo) y no siempre aparecen todas: son del mismo grupo las que alguna vez se
+    liquidaron juntas. Una liquidación repetida cuenta una vez."""
+    filas, grupos, nombres = [], [], {}
+    for archivo in archivos or []:
+        nombre = getattr(archivo, "name", "liquidación")
+        wb = openpyxl.load_workbook(_como_archivo(_leer_bytes(archivo), nombre), data_only=True, read_only=True)
+        if "Resumen" not in wb.sheetnames or "Detalle" not in wb.sheetnames:
+            wb.close()
+            raise ValueError(f"El archivo '{nombre}' no parece una liquidación de Rappi "
+                             "(le falta la hoja 'Resumen' o 'Detalle').")
+        resumen = [[v for v in f if v is not None] for f in wb["Resumen"].iter_rows(values_only=True)]
+        fecha = lambda clave: next((pd.to_datetime(f[-1], errors="coerce") for f in resumen
+                                    if len(f) > 1 and str(f[0]).lower().startswith(clave)), pd.NaT)
+        importe = 0.0
+        for f in resumen:
+            rotulos = {re.sub(r'^sum (of|de)\s+', '', re.sub(r'\s+', ' ', str(v)).strip().lower()) for v in f[:-1]}
+            if rotulos & set(CONCEPTOS_PERCEPCION_IIBB) and isinstance(f[-1], (int, float)):
+                importe += abs(float(f[-1]))
+        detalle = wb["Detalle"].iter_rows(min_row=2, values_only=True)
+        enc = [str(v).strip().lower() if v is not None else "" for v in next(detalle, [])]
+        tiendas = set()
+        if "id de la tienda" in enc:
+            col = enc.index("id de la tienda")
+            col_nombre = enc.index("nombre de la tienda") if "nombre de la tienda" in enc else col
+            for f in detalle:
+                if len(f) > max(col, col_nombre) and f[col] not in (None, ""):
+                    tiendas.add(str(f[col]).strip())
+                    nombres[str(f[col]).strip()] = str(f[col_nombre] or f[col]).strip()
+        wb.close()
+        if not tiendas:
+            continue
+        unidos = [g for g in grupos if g & tiendas]
+        grupos = [g for g in grupos if not g & tiendas] + [tiendas.union(*unidos)]
+        if importe:
+            filas.append({"Tienda": min(tiendas), "Inicio": fecha("inicio per"), "Fin": fecha("fin per"),
+                          "Importe": round(importe, 2)})
+    df = pd.DataFrame(filas, columns=["Tienda", "Inicio", "Fin", "Importe"])
+    df["Tienda"] = df["Tienda"].apply(
+        lambda x: ", ".join(sorted(nombres[i] for i in next(g for g in grupos if x in g))))
+    return df.dropna().drop_duplicates().sort_values(["Tienda", "Inicio"]).reset_index(drop=True)
+
+
+def identificar_percepciones_devueltas(sin_liquidacion, percepciones):
+    """Transferencias sin liquidación que son la suma de las percepciones de una
+    tienda en períodos seguidos, de al menos dos liquidaciones y anteriores a la
+    transferencia. Si coincide más de una tienda o tramo, no se toma."""
+    encontradas = []
+    for i, r in sin_liquidacion.iterrows():
+        m = PATRON_SIN_LIQUIDACION.match(str(r["Concepto"]).strip())
+        if not m:
+            continue
+        fecha = pd.Timestamp(int(m.group(3)), int(m.group(2)), int(m.group(1)))
+        opciones = []
+        for tienda, g in percepciones[percepciones["Fin"] < fecha].groupby("Tienda"):
+            g = g.reset_index(drop=True)
+            for a in range(len(g)):
+                for b in range(a + 1, len(g)):
+                    if abs(round(g.loc[a:b, "Importe"].sum(), 2) - r["Importe"]) <= TOL_PERCEPCIONES:
+                        opciones.append({"Fila": i, "Tienda": tienda, "Inicio": g.at[a, "Inicio"],
+                                         "Fin": g.at[b, "Fin"], "Importe": round(float(r["Importe"]), 2),
+                                         "Concepto": r["Concepto"], "Detalle": g.loc[a:b]})
+        if len(opciones) == 1:
+            encontradas.append(opciones[0])
+    return encontradas
+
+
+def aplicar_percepciones_devueltas(pendientes, sin_liquidacion, reintegros, percepciones, avisos=None):
+    """Cruza las percepciones devueltas: la transferencia deja de estar sin
+    liquidación, salen los conceptos de percepción que seguían pendientes en los
+    bloques de esos meses, y el resto (percepción incluida en las facturas que
+    Rappi anuló) queda en positivo en el bloque de reintegros, que lo descuenta.
+    El total del cuadro no cambia.
+    Devuelve (filas del pendientes a sacar, sin_liquidacion, reintegros, encontradas)."""
+    enc = identificar_percepciones_devueltas(sin_liquidacion, percepciones)
+    if not enc:
+        return [], sin_liquidacion, reintegros, []
+    total = round(sum(e["Importe"] for e in enc), 2)
+    por_mes = {}
+    for d in pd.concat([e["Detalle"] for e in enc]).itertuples():
+        clave = MESES_ES[d.Inicio.month].lower()
+        por_mes[clave] = por_mes.get(clave, 0) + d.Importe
+
+    texto, monto = _texto(pendientes), pd.to_numeric(pendientes.iloc[:, 3], errors="coerce")
+    normal = texto.str.lower().str.replace(r'\s+', ' ', regex=True)
+    bloques, mes = {}, None
+    for i, t in normal.items():
+        if t.startswith("total saldo del mes"):
+            break
+        m = re.match(r'^gastos faltan registrar (?:acreditaciones de )?([a-z]+)', t)
+        if m:
+            mes = m.group(1)
+        elif not t:
+            mes = None
+        elif mes in por_mes and pd.notna(monto[i]) and t in CONCEPTOS_PERCEPCION_IIBB + (CONCEPTO_BONIF_PERCEPCION,):
+            bloques.setdefault(mes, []).append(i)
+    sacar = []
+    for mes, filas in bloques.items():
+        pendiente = -sum(monto[i] for i in filas)
+        if 0 < pendiente <= por_mes[mes] + TOL_PERCEPCIONES:
+            sacar += filas
+    cancelado = round(-sum(monto[i] for i in sacar), 2)
+    resto = round(total - cancelado, 2)
+    desde, hasta = min(e["Inicio"] for e in enc), max(e["Fin"] for e in enc)
+    reintegros = list(reintegros)
+    if abs(resto) >= 0.005:
+        reintegros.append((f"Reintegro ya cobrado: percepción IIBB {desde:%d/%m/%Y} al {hasta:%d/%m/%Y} "
+                           f"({len(enc)} transferencia/s)", resto))
+    _avisar(avisos, f"{len(enc)} acreditación/es sin liquidación por {_fmt_ar_easa(total)} son percepciones de IIBB "
+                    f"que Rappi devolvió ({desde:%d/%m/%Y} al {hasta:%d/%m/%Y}): cancelan "
+                    f"{_fmt_ar_easa(cancelado)} de percepciones pendientes y {_fmt_ar_easa(resto)} se descuentan del "
+                    "reintegro a cobrar.")
+    return sacar, sin_liquidacion.drop(index=[e["Fila"] for e in enc]).reset_index(drop=True), reintegros, enc
 
 
 def agregar_fecha_pago_cuadro(cuadro_conceptos, info_liquidaciones):
@@ -1342,8 +1472,11 @@ def exportar_conciliacion(pendientes, hojas_datos):
 def correr_conciliacion_rappi_ronda(archivos_liq, archivos_pdf, archivo_recaudacion,
                                     archivo_hio_documento, archivo_hio_metodo,
                                     archivo_reporte_atalaya, archivo_pendientes_mes_anterior,
-                                    archivo_banco=None):
+                                    archivo_banco=None, archivos_liq_anteriores=None):
     """
+    archivos_liq_anteriores (opcional): liquidaciones de meses anteriores. Sólo se
+    usan para reconocer percepciones de IIBB devueltas entre las acreditaciones
+    sin liquidación.
     archivo_banco (opcional): extracto bancario con las transferencias de Rappi
     del mes. Si se carga, las liquidaciones cobradas se determinan por
     transferencia y lo que no corresponde a ninguna liquidación queda como
@@ -1504,6 +1637,16 @@ def correr_conciliacion_rappi_ronda(archivos_liq, archivos_pdf, archivo_recaudac
         _avisar(avisos, f"Hay {len(sin_liq_ant)} acreditación/es sin liquidación del cierre anterior: "
                         "sin el extracto bancario se arrastran sin cambios.")
 
+    # Acreditaciones sin liquidación que son percepciones de IIBB devueltas
+    percepciones_devueltas = []
+    if len(acred["sin_liquidacion"]):
+        percepciones = leer_percepciones_liquidaciones(
+            list(archivos_liq_anteriores or []) + [_como_archivo(datos, nombre) for nombre, datos in liq_datos])
+        filas_percepcion, acred["sin_liquidacion"], reintegros, percepciones_devueltas = \
+            aplicar_percepciones_devueltas(pendientes, acred["sin_liquidacion"].reset_index(drop=True),
+                                           reintegros, percepciones, avisos)
+        filas_a_sacar |= set(filas_percepcion)
+
     # Pendientes
     conceptos = extraer_conceptos_cuadro_conceptos(cuadro)
     acred["reintegros"] = reintegros
@@ -1592,6 +1735,9 @@ def correr_conciliacion_rappi_ronda(archivos_liq, archivos_pdf, archivo_recaudac
                                 "diferencias": len(dif_pend)},
         "facturas_saldadas_no_cruzadas": sobrantes,
         "posibles_duplicados": duplicados,
+        "percepciones_devueltas": [
+            (f"{e['Tienda']} — {e['Inicio']:%d/%m/%Y} al {e['Fin']:%d/%m/%Y} — {e['Concepto']}", e["Importe"])
+            for e in percepciones_devueltas],
         "notas_credito": resumen_notas_credito(ncs_nuevas, ncs_registradas, refacturacion, reintegros,
                                                nc["sin_nc"]),
         "saldadas_despues": [
