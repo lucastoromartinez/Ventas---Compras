@@ -2807,12 +2807,13 @@ def escribir_devoluciones_sin_nc(df, sacar, nuevas):
 
 
 def preparar_notas_credito(pendientes, piezas, recaudacion_mes, anio, mes_numero, advertencias=None,
-                           mayor_anterior=None):
+                           mayor_anterior=None, excluir_asientos=()):
     """Cruza las notas de crédito (pendientes y nuevas) contra el Debe del mes y
     contra los asientos con fecha anterior cargados después del cierre. Devuelve
     un dict: pendientes (sin las registradas y con las devoluciones sin NC),
     nuevas (todas las del mes, para el reintegro), para_bloque (las nuevas que
-    no están en el mayor), registradas, reintegros y sin_nc."""
+    no están en el mayor), registradas, reintegros y sin_nc. excluir_asientos:
+    números de asientos del Debe que ya se explicaron por otro lado."""
     ncs_nuevas = notas_credito_a_df(piezas.get('notas_credito'))
     ncs_ant = extraer_nc_pendientes(pendientes)
     repetidas = ncs_nuevas["Nro Factura"].isin(set(ncs_ant["Nro Factura"]))
@@ -2847,7 +2848,7 @@ def preparar_notas_credito(pendientes, piezas, recaudacion_mes, anio, mes_numero
     fin = pd.Timestamp(anio, mes_numero, calendar.monthrange(anio, mes_numero)[1])
     del_mes = asientos_de_gastos(recaudacion_mes, desde=inicio, hasta=fin)
     debitos = pd.concat([d for d in (retroactivos, del_mes) if len(d)] or [del_mes], ignore_index=True)
-    debitos = debitos[debitos["Debe"] > 0]
+    debitos = debitos[(debitos["Debe"] > 0) & ~debitos["Asiento"].apply(_nro_asiento).isin(set(excluir_asientos))]
     por_numero = buscar_saldadas_despues_del_cierre(debitos, todas, columna="Debe")
     partes.append(por_numero)
     debitos = debitos[~debitos["Asiento"].isin(set(por_numero["Asiento"]))]
@@ -2888,7 +2889,9 @@ TOPE_DIFERENCIA_CENTAVOS = 100
 def avisar_posibles_duplicados(recaudacion, anio, mes_numero, advertencias=None):
     """Avisa los asientos del mes con igual período e importe en el Haber: pueden
     ser la misma factura registrada dos veces. No cambia nada del cruce. Si
-    tienen números de factura distintos son facturas distintas."""
+    tienen números de factura distintos son facturas distintas.
+    Devuelve una lista de dicts: clave ('ddmm_ddmm'), asientos, importe (de cada
+    uno) y de_mas (lo que sobraría si están repetidos)."""
     gastos = asientos_de_gastos(recaudacion, desde=pd.Timestamp(anio, mes_numero, 1))
     gastos = gastos[gastos["Haber"] > 0]
     grupos = {}
@@ -2902,11 +2905,13 @@ def avisar_posibles_duplicados(recaudacion, anio, mes_numero, advertencias=None)
         asientos = list(dict.fromkeys(_nro_asiento(a["Asiento"]) for a in filas))
         if len(asientos) < 2 or (len(numeros) == len(filas) and len(set(numeros)) == len(numeros)):
             continue
-        pares.append((f"asientos {' y '.join(asientos)}, período {clave[:2]}/{clave[2:4]} al "
-                      f"{clave[5:7]}/{clave[7:9]}, {_fmt_ar(importe)}", importe * (len(asientos) - 1)))
+        pares.append({"clave": clave, "asientos": asientos, "importe": round(importe, 2),
+                      "de_mas": round(importe * (len(asientos) - 1), 2)})
     if pares:
-        _avisar(advertencias, f"Posibles facturas duplicadas en el mayor por {_fmt_ar(sum(m for _, m in pares))}, "
-                              "revisar con Contabilidad: " + "; ".join(texto for texto, _ in pares) + ".")
+        _avisar(advertencias, f"Posibles facturas duplicadas en el mayor por {_fmt_ar(sum(d['de_mas'] for d in pares))}, "
+                              "revisar con Contabilidad: " + "; ".join(
+                                  f"asientos {' y '.join(d['asientos'])}, período {d['clave'][:2]}/{d['clave'][2:4]} al "
+                                  f"{d['clave'][5:7]}/{d['clave'][7:9]}, {_fmt_ar(d['importe'])}" for d in pares) + ".")
     return pares
 
 

@@ -586,7 +586,16 @@ with tab_conciliacion:
                     for texto, monto in s["facturas_saldadas_no_cruzadas"]
                 )
                 st.markdown(
-                    f'<div class="liq-card warn"><div class="liq-id">Facturas saldadas no cruzadas</div>{detalle}</div>',
+                    f'<div class="liq-card warn"><div class="liq-id">Registrada, nos falta PDF factura</div>{detalle}</div>',
+                    unsafe_allow_html=True
+                )
+            if s["posibles_duplicados"]:
+                detalle = "".join(
+                    f'<div class="liq-detail">{texto} &nbsp;—&nbsp; {_pesos_ronda(monto)}</div>'
+                    for texto, monto in s["posibles_duplicados"]
+                )
+                st.markdown(
+                    f'<div class="liq-card warn"><div class="liq-id">Posible duplicación factura</div>{detalle}</div>',
                     unsafe_allow_html=True
                 )
 

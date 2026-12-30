@@ -46,7 +46,9 @@ Revisión 30/10/2026 (mismas reglas que EASA):
   y la diferencia va a 'Diferencia Percepción de IVA'.
 - Lo saldado en el mayor sin cruzar se identifica con la factura atrasada del
   mismo período e importe cuando está entre las subidas.
-- Las líneas del bloque 'Factura saldada no cruzada' no se leen como pendientes.
+- Las líneas de los bloques 'Registrada, nos falta PDF factura' (antes 'Factura
+  saldada no cruzada') y 'Posible duplicación factura' no se leen como pendientes:
+  se cancelan cuando llega la factura o se corrige el asiento repetido.
 - El mayor se recorta al último día del mes.
 - Las líneas 'Ventas mm-aaaa …' de cierres anteriores se sacan cuando ya están
   registradas en el mayor.
@@ -118,6 +120,9 @@ from logica_conciliacion_rappi import (
     preparar_notas_credito,
     _leer_mayor_anterior,
     avisar_posibles_duplicados,
+    asientos_de_gastos,
+    asientos_retroactivos,
+    _nro_asiento,
     avisar_diferencia_final,
     reintegro_del_mes,
     cobrar_reintegros_con_banco,
@@ -532,7 +537,8 @@ def extraer_facturas_pendientes(pendientes):
     for i, t in texto.items():
         # Las líneas del bloque 'Factura saldada no cruzada' son ajustes que
         # quedan fijos (la factura ya está en el mayor): no son pendientes.
-        if t.lower().startswith("factura saldada no cruzada"):
+        if t.lower().startswith((TITULO_REGISTRADA_VIEJO.lower(), TITULO_REGISTRADA_SIN_PDF.lower(),
+                                  TITULO_POSIBLE_DUPLICACION.lower())):
             en_saldadas = True
             continue
         if not t:
@@ -914,6 +920,140 @@ def facturas_saldadas_no_cruzadas(mayor, falta_pendientes, consumidas, atrasadas
     return sobrantes, pagadas
 
 
+TITULO_POSIBLE_DUPLICACION = "Posible duplicación factura"
+TITULO_REGISTRADA_SIN_PDF = "Registrada, nos falta PDF factura"
+TITULO_REGISTRADA_VIEJO = "Factura saldada no cruzada"      # cierres hasta octubre 2026
+
+
+def _lineas_de_bloque(df, *titulos):
+    """[(fila, texto, monto)] de los bloques con esos títulos."""
+    texto, monto = _texto(df), pd.to_numeric(df.iloc[:, 3], errors="coerce")
+    titulos, dentro, filas = {t.lower() for t in titulos}, False, []
+    for i, t in texto.items():
+        if t.lower() in titulos:
+            dentro = True
+        elif not t:
+            dentro = False
+        elif dentro and pd.notna(monto[i]):
+            filas.append((i, t, round(float(monto[i]), 2)))
+    return filas
+
+
+def _sacar_filas(df, filas, *titulos):
+    """Saca las filas y los títulos de esos bloques que quedan sin líneas."""
+    texto, filas = _texto(df), set(filas)
+    titulos = {t.lower() for t in titulos}
+    for i, t in texto.items():
+        if t.lower() in titulos:
+            fin = i + 1
+            while fin < len(df) and texto[fin]:
+                fin += 1
+            if fin > i + 1 and set(range(i + 1, fin)) <= filas:
+                filas.add(i)
+    return df.drop(index=list(filas)).reset_index(drop=True)
+
+
+def resolver_registradas_sin_pdf(pendientes, atrasadas, reemplazadas, avisos=None):
+    """Renglones 'Registrada, nos falta PDF factura' de cierres anteriores cuya
+    factura llegó: el asiento ya está en un mes cerrado, así que no se cruza con
+    el mayor del mes. La factura que reemplazó a sus conceptos y el renglón se
+    cancelan entre sí (por número, o por período cuando suman exacto). Si la
+    factura no reemplazó conceptos, el renglón queda, con su número.
+    Devuelve (pendientes, facturas atrasadas ya registradas en un cierre anterior)."""
+    titulos = (TITULO_REGISTRADA_SIN_PDF, TITULO_REGISTRADA_VIEJO)
+    lineas = _lineas_de_bloque(pendientes, *titulos)
+    if not lineas:
+        return pendientes, []
+    pend = extraer_facturas_pendientes(pendientes)
+    pend["_nro"] = pend["Nro Factura"].apply(homologar_factura)
+    pend["_clave"] = pend["Periodo"].apply(lambda p: clave_periodo(p) if isinstance(p, str) else None)
+    sueltas = atrasadas[~atrasadas["Nro Factura"].isin(list(reemplazadas))].copy()
+    sueltas["_nro"] = sueltas["Nro Factura"].apply(homologar_factura)
+    sueltas["_clave"] = sueltas["Periodo"].apply(lambda p: clave_periodo(p) if isinstance(p, str) else None)
+    sacar, usadas, ya_registradas = [], set(), []
+    pendientes = pendientes.copy()
+
+    # Primero las que tienen número: así no entran en la suma de un período.
+    for fila, texto, monto in sorted(lineas, key=lambda l: l[1].startswith("Sin identificar")):
+        libres = pend[~pend.index.isin(usadas)]
+        if texto.startswith("Sin identificar"):
+            clave = clave_periodo(texto)
+            cand, suelta = libres[libres["_clave"] == clave], sueltas[sueltas["_clave"] == clave]
+            idx = (_subset(cand, monto) if clave and len(cand) else None) or []
+        else:
+            nro = homologar_factura(texto)
+            cand = libres[(libres["_nro"] == nro) & ((libres["Importe"] - monto).abs() <= TOL_FACTURAS)]
+            idx, suelta = list(cand.index[:1]), sueltas[sueltas["_nro"] == nro]
+        if idx:
+            usadas |= set(idx)
+            sacar += [fila] + list(pend.loc[idx, "Fila"])
+            _avisar(avisos, f"«{texto}» ({_fmt_ar(monto)}) quedó respaldada por "
+                            + ", ".join(pend.loc[idx, "Nro Factura"]) + ": salen del pendientes.")
+            continue
+        suelta = suelta[(suelta["Importe"] - monto).abs() <= TOL_FACTURAS]
+        if len(suelta) == 1 and suelta["Nro Factura"].iloc[0] not in ya_registradas:
+            nro = suelta["Nro Factura"].iloc[0]
+            ya_registradas.append(nro)
+            pendientes.iat[fila, 1] = nro
+            _avisar(avisos, f"«{texto}» ({_fmt_ar(monto)}) es la factura {nro}: ya está registrada, pero ninguna "
+                            "liquidación la descontó.")
+        elif texto.startswith("Sin identificar") and len(cand):
+            _avisar(avisos, f"«{texto}» ({_fmt_ar(monto)}): las facturas de ese período que están en el pendientes "
+                            f"suman {_fmt_ar(cand['Importe'].sum())}, no se canceló. Diferencia "
+                            f"{_fmt_ar(monto - cand['Importe'].sum())}.")
+    return _sacar_filas(pendientes, sacar, *titulos), ya_registradas
+
+
+def resolver_posibles_duplicados(pendientes, recaudacion, mayor_anterior, anio, mes, avisos=None):
+    """Renglones 'Posible duplicación factura' de cierres anteriores que se
+    corrigieron en el mayor: con un asiento en el Debe por ese importe (o por la
+    suma de varios), o porque uno de los asientos ya no está.
+    Devuelve (pendientes, asientos del Debe usados)."""
+    lineas = _lineas_de_bloque(pendientes, TITULO_POSIBLE_DUPLICACION)
+    if not lineas:
+        return pendientes, []
+    fin = pd.Timestamp(anio, mes, calendar.monthrange(anio, mes)[1])
+    debitos = pd.concat([asientos_retroactivos(recaudacion, mayor_anterior, anio, mes),
+                         asientos_de_gastos(recaudacion, desde=pd.Timestamp(anio, mes, 1), hasta=fin)],
+                        ignore_index=True)
+    sacar, usados = [], []
+    for _, d in debitos[debitos["Debe"] > 0].iterrows():
+        libres = pd.DataFrame([l for l in lineas if l[0] not in sacar], columns=["Fila", "Texto", "Importe"])
+        idx = _subset(libres, d["Debe"]) if len(libres) else None
+        if idx:
+            sacar += list(libres.loc[idx, "Fila"])
+            usados.append(_nro_asiento(d["Asiento"]))
+            _avisar(avisos, f"Duplicación corregida: el asiento {usados[-1]} anula "
+                            + "; ".join(libres.loc[idx, "Texto"]) + ".")
+    presentes = set(asientos_de_gastos(recaudacion)["Asiento"].apply(_nro_asiento))
+    for fila, texto, _ in lineas:
+        nros = re.search(r'\(asientos ([\d y]+)\)', texto)
+        nros = nros.group(1).split(" y ") if nros else []
+        faltan = [n for n in nros if n not in presentes]
+        if fila not in sacar and len(faltan) == 1 and len(nros) == 2:
+            sacar.append(fila)
+            _avisar(avisos, f"Duplicación corregida: el asiento {faltan[0]} ya no está en el mayor ({texto}).")
+    return _sacar_filas(pendientes, sacar, TITULO_POSIBLE_DUPLICACION), usados
+
+
+def separar_posibles_duplicados(sobrantes, duplicados):
+    """Saca de las facturas saldadas no cruzadas las 'Sin identificar' que son el
+    asiento repetido de un par con igual período e importe
+    (avisar_posibles_duplicados). Devuelve (sobrantes, líneas de duplicados)."""
+    quedan, lineas = [], []
+    for texto, monto in sobrantes:
+        par = next((d for d in duplicados
+                    if texto == "Sin identificar Periodo {}-{} al {}-{}".format(
+                        d["clave"][0:2], d["clave"][2:4], d["clave"][5:7], d["clave"][7:9])
+                    and abs(d["de_mas"] - monto) <= TOL_FACTURAS), None)
+        if par is None:
+            quedan.append((texto, monto))
+        else:
+            periodo = texto.replace("Sin identificar ", "")
+            lineas.append((f"{periodo} (asientos {' y '.join(par['asientos'])})", monto))
+    return quedan, sorted(lineas, key=lambda l: (l[0][11:13], l[0][8:10]))
+
+
 # ─────────────────────────────────────────────
 # ACREDITACIONES
 # ─────────────────────────────────────────────
@@ -986,7 +1126,7 @@ def _texto_factura(fila):
 
 def armar_pendientes(pendientes_mes_anterior, anio, mes, filas_a_sacar, sobrantes,
                      conceptos, falta_facturas_mes, acreditaciones, ventas_sistema,
-                     diferencias_venta, recaudacion, avisos=None):
+                     diferencias_venta, recaudacion, avisos=None, duplicados=()):
     """Genera el pendientes del mes a partir del del mes anterior."""
     df = pendientes_mes_anterior.reset_index(drop=True).copy()
     mes_nombre = MESES_ES[mes]
@@ -998,6 +1138,9 @@ def armar_pendientes(pendientes_mes_anterior, anio, mes, filas_a_sacar, sobrante
     if _texto(df).eq(f"Gastos Faltan Registrar {etiqueta}").any():
         _avisar(avisos, f"{etiqueta} ya estaba en el cuadro de pendientes, no se volvió a agregar.")
         return df
+
+    # Los cierres viejos traen el título anterior del bloque
+    df.loc[_texto(df).str.lower().eq(TITULO_REGISTRADA_VIEJO.lower()), df.columns[1]] = TITULO_REGISTRADA_SIN_PDF
 
     # Fecha de cierre (primera celda con fecha del encabezado)
     for i in range(min(5, len(df))):
@@ -1037,7 +1180,9 @@ def armar_pendientes(pendientes_mes_anterior, anio, mes, filas_a_sacar, sobrante
     if viejo is not None:
         partes += [_filas_vacias(df, 1), viejo]
     if sobrantes:
-        partes += [_filas_vacias(df, 1), _bloque(df, [("Factura saldada no cruzada", None)] + sobrantes)]
+        partes += [_filas_vacias(df, 1), _bloque(df, [(TITULO_REGISTRADA_SIN_PDF, None)] + sobrantes)]
+    if duplicados:
+        partes += [_filas_vacias(df, 1), _bloque(df, [(TITULO_POSIBLE_DUPLICACION, None)] + list(duplicados))]
     partes += [_filas_vacias(df, 2),
                _bloque(df, [(f"Gastos Faltan Registrar {etiqueta}", None)] + agrupar_conceptos(conc_mes) + fact_mes)]
     negativas = acreditaciones["negativas"]
@@ -1147,7 +1292,8 @@ def _es_titulo(texto):
     if not isinstance(texto, str):
         return hasattr(texto, "year")
     t = texto.strip().lower()
-    if re.match(rf"^({'|'.join(m.lower() for m in MESES_ES[1:])})(\s+\d{{4}})?$", t):
+    if t in (TITULO_POSIBLE_DUPLICACION.lower(), TITULO_REGISTRADA_SIN_PDF.lower()) or re.match(
+            rf"^({'|'.join(m.lower() for m in MESES_ES[1:])})(\s+\d{{4}})?$", t):
         return True
     return t.startswith(("gastos faltan registrar", "acreditaciones", "total saldo del mes",
                          TITULO_DEVOLUCIONES_SIN_NC.lower(), "diferencia de venta y extracto", "gastos no pertenecientes"))
@@ -1281,14 +1427,20 @@ def correr_conciliacion_rappi_ronda(archivos_liq, archivos_pdf, archivo_recaudac
     pendientes, reemplazadas, liqs_siguen_sin_factura, no_agregar = aplicar_facturas_atrasadas_ronda(
         pendientes, liqs_anteriores_sin_factura, atrasadas, anio, mes, avisos,
         detalle_de_facturas(piezas.get('facturas')))
-    atrasadas = atrasadas[~atrasadas["Nro Factura"].isin(list(reemplazadas) + list(no_agregar))
+    # Renglones de cierres anteriores que se resuelven este mes
+    pendientes, ya_registradas = resolver_registradas_sin_pdf(
+        pendientes, atrasadas[~atrasadas["Nro Factura"].isin(list(no_agregar))], reemplazadas, avisos)
+    mayor_anterior = _leer_mayor_anterior(archivo_pendientes_mes_anterior)
+    pendientes, asientos_duplicados = resolver_posibles_duplicados(
+        pendientes, recaudacion, mayor_anterior, anio, mes, avisos)
+    atrasadas = atrasadas[~atrasadas["Nro Factura"].isin(list(reemplazadas) + list(no_agregar) + ya_registradas)
                           ].reset_index(drop=True)
 
     # Notas de crédito: las del pendientes que se registraron en el Debe del mes
     # salen; las nuevas van al bloque del mes. Reintegro del mes = notas de
     # crédito − facturas atrasadas que ninguna liquidación descontó.
     nc = preparar_notas_credito(pendientes, piezas, recaudacion, anio, mes, avisos,
-                                _leer_mayor_anterior(archivo_pendientes_mes_anterior))
+                                mayor_anterior, asientos_duplicados)
     pendientes, ncs_nuevas = nc["pendientes"], nc["nuevas"]
     ncs_registradas, reintegros = nc["registradas"], nc["reintegros"]
     refacturacion = atrasadas[["Nro Factura", "Periodo", "Importe"]]
@@ -1355,6 +1507,8 @@ def correr_conciliacion_rappi_ronda(archivos_liq, archivos_pdf, archivo_recaudac
     # Pendientes
     conceptos = extraer_conceptos_cuadro_conceptos(cuadro)
     acred["reintegros"] = reintegros
+    sobrantes, duplicados = separar_posibles_duplicados(
+        sobrantes, avisar_posibles_duplicados(recaudacion, anio, mes, avisos))
     pendientes_nuevo = armar_pendientes(
         pendientes, anio, mes, filas_a_sacar, sobrantes, conceptos,
         pd.concat([falta_mes, filas_nc_para_bloque(nc["para_bloque"], anio, mes)], ignore_index=True), acred,
@@ -1365,9 +1519,9 @@ def correr_conciliacion_rappi_ronda(archivos_liq, archivos_pdf, archivo_recaudac
         ],
         recaudacion=recaudacion,
         avisos=avisos,
+        duplicados=duplicados,
     )
 
-    avisar_posibles_duplicados(recaudacion, anio, mes, avisos)
     centavos = pendientes_nuevo[_texto(pendientes_nuevo).str.lower().str.startswith("diferencia de centavo")]
     if len(centavos):
         avisar_diferencia_final(pd.to_numeric(centavos.iloc[-1, 3], errors="coerce"), avisos)
@@ -1437,6 +1591,7 @@ def correr_conciliacion_rappi_ronda(archivos_liq, archivos_pdf, archivo_recaudac
         "facturas_pendientes": {"match": len(match_pend) + len(pagadas), "falta": len(falta_pend),
                                 "diferencias": len(dif_pend)},
         "facturas_saldadas_no_cruzadas": sobrantes,
+        "posibles_duplicados": duplicados,
         "notas_credito": resumen_notas_credito(ncs_nuevas, ncs_registradas, refacturacion, reintegros,
                                                nc["sin_nc"]),
         "saldadas_despues": [
