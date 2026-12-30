@@ -2352,6 +2352,15 @@ def ejecutar_cruces(df_mayor_dep, df_extracto_dep, df_proveedores=None):
     if df_proveedores is not None:
         df_proveedores_def = limpiar_proveedores(
             df_proveedores, match_mayor, match_mayor1, match_extracto3, match_extracto5)
+        # Pagos programados para después del último día del extracto: el banco todavía no los
+        # debitó, son de la conciliación siguiente. Si entraban, quedaban como "débito del banco
+        # sin registrar" que el extracto no tiene (Ronda dic-26: 50 pagos del 22/12 con extracto
+        # al 18/12, diferencia de -215.456.015,76).
+        fpago = pd.to_datetime(df_proveedores_def.get("Fecha de pago"), errors="coerce")
+        col_f = next((c for c in df_extracto_dep.columns if str(c).strip().lower() == "fecha"), None)
+        ult_banco = pd.to_datetime(df_extracto_dep[col_f], errors="coerce").max() if col_f is not None else pd.NaT
+        if fpago is not None and pd.notna(ult_banco):
+            df_proveedores_def = df_proveedores_def[~(fpago > ult_banco)]
         match_extracto7, match_mayor7, falta_extracto7, falta_mayor7 = cruzar_proveedores_descarga(
             falta_extracto6, falta_mayor6, ejecutar=True, df_proveedores_def=df_proveedores_def)
     else:
@@ -2659,34 +2668,33 @@ def _subconjunto_exacto(valores, objetivo, tol=0.01, exigir_unico=True):
     meta, tol_c = int(round(objetivo * 100)), int(round(tol * 100))
     mitad = len(vals) // 2
 
+    # Todas las sumas de cada mitad con numpy (hasta 2^20 por mitad): con dicts de Python
+    # tardaba ~0,2 s por llamada y EASA dic-26 hace decenas de llamadas.
     def sumas(rango):
-        res = {0: [1, ()]}          # suma -> [cantidad de combinaciones, una combinación]
+        tot, bits = np.zeros(1, dtype=np.int64), np.zeros(1, dtype=np.int64)
         for i in rango:
-            nuevas = {}
-            for s_, (n, comb) in res.items():
-                t = s_ + vals[i]
-                if t in nuevas:
-                    nuevas[t][0] += n
-                else:
-                    nuevas[t] = [n, comb + (i,)]
-            for t, (n, comb) in nuevas.items():
-                if t in res:
-                    res[t][0] += n
-                else:
-                    res[t] = [n, comb]
-        return res
+            tot = np.concatenate([tot, tot + vals[i]])
+            bits = np.concatenate([bits, bits | (1 << i)])
+        return tot, bits
 
-    izq, der = sumas(range(mitad)), sumas(range(mitad, len(vals)))
+    (s_izq, b_izq), (s_der, b_der) = sumas(range(mitad)), sumas(range(mitad, len(vals)))
+    orden = np.argsort(s_der, kind="stable")
+    s_der, b_der = s_der[orden], b_der[orden]
     soluciones, una = 0, None
-    for s_i, (n_i, c_i) in izq.items():
-        for d in range(-tol_c, tol_c + 1):
-            r = der.get(meta - s_i + d)
-            if r is not None:
-                comb = c_i + r[1]
-                if not comb:
-                    continue
-                soluciones += n_i * r[0]
-                una = comb
+    for d in range(-tol_c, tol_c + 1):
+        buscado = meta + d - s_izq
+        lo = np.searchsorted(s_der, buscado, side="left")
+        hi = np.searchsorted(s_der, buscado, side="right")
+        cuenta = hi - lo
+        # suma 0 en las dos mitades no cuenta (incluye el par vacío + vacío), igual que antes
+        if meta + d == 0:
+            cuenta = np.where(s_izq == 0, 0, cuenta)
+        soluciones += int(cuenta.sum())
+        hay = np.nonzero(cuenta > 0)[0]
+        if len(hay) and una is None:
+            k = hay[0]
+            m = int(b_izq[k] | b_der[lo[k]])
+            una = tuple(i for i in range(len(vals)) if m >> i & 1)
     if una is None or (exigir_unico and soluciones != 1):
         return None
     return list(una)
@@ -3305,13 +3313,26 @@ class Apareo:
         self.p["grupo"] = 0
         self.p["regla"] = ""
         self.grupo = 0
+        # Copia booleana de estado == "pendiente": _pend se llama miles de veces y comparar
+        # el texto en todas las filas cada vez era la mitad del tiempo de la conciliación
+        self._abierto = np.ones(len(self.p), dtype=bool)
+
+    def _sync_abierto(self):
+        # algunas reglas agregan renglones a self.p (líneas de diferencia): se recalcula
+        if len(self._abierto) != len(self.p):
+            self._abierto = (self.p["estado"] == "pendiente").to_numpy()
 
     def _pend(self, mask):
+        self._sync_abierto()
+        if isinstance(mask, pd.Series) and mask.index.equals(self.p.index):
+            return self.p[mask.to_numpy(dtype=bool) & self._abierto]
         return self.p[mask & (self.p["estado"] == "pendiente")]
 
     def _cerrar(self, idx, regla):
         self.grupo += 1
         self.p.loc[idx, ["estado", "grupo", "regla"]] = ["conciliado", self.grupo, regla]
+        self._sync_abierto()
+        self._abierto[self.p.index.get_indexer(list(idx))] = False
 
     @staticmethod
     def _score(a, b):
